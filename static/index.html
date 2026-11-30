@@ -460,7 +460,7 @@ const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','
               ['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
               ['an-overview','Përmbledhja','insights','Analitika'],['an-product','Analiza e artikullit','trend','Analitika'],
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
-              ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
+              ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-ml','Parashikimi (ML)','trend','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
               ['costing','Kostot standarde','coins','Kostot'],['pricelist','Lista e çmimeve','tag','Kostot'],['operations','Operacionet dhe tarifat','wrench','Kostot'],
               ['purchases','Porositë e blerjes','doc','Blerjet'],['suppliers','Furnitorët','truck','Blerjet'],
               ['users','Përdoruesit','users','Administrimi'],['backups','Kopjet rezervë','disk','Administrimi'],
@@ -813,13 +813,17 @@ function movementDialog(kind, presetPid, presetLot) {
     const body = { kind, product_id: p.id, location_id: +v.location_id, lot: v.lot, reference: v.reference, note: v.note, client_id: cid };
     if (kind === 'ADJUST') body.counted = v.counted; else body.qty = v.qty;
     if (kind === 'TRANSFER') body.to_location_id = +v.to_location_id;
+    const usual = typical?.[kind === 'IN' ? 'IN' : 'OUT'];
+    if (['IN', 'OUT', 'TRANSFER'].includes(kind) && usual?.warn_above && +v.qty > usual.warn_above &&
+        !confirm(`${fmt(+v.qty)} ${UNIT(p.unit)} është shumë më tepër se zakonisht për ${p.sku} (zakonisht rreth ${fmt(usual.median)}, rrallë mbi ${fmt(usual.p95)}).\n\nA është sasia e saktë?`))
+      throw new Error('Kontrolloni sasinë');
     if (kind === 'IN' && v.unit_cost !== '') body.unit_cost = v.unit_cost;
     if (kind === 'OUT' && v.customer) body.customer = v.customer;
     const r = await api('/movements', { method: 'POST', body });
     toast(r.message || 'U ruajt');
   });
   if (kind === 'OUT') loadCustomers().then(cs => { const dl = $('#custlist'); if (dl) dl.innerHTML = cs.filter(c => c.active).map(c => `<option value="${esc(c.name)}">`).join(''); });
-  let detail = [];
+  let detail = [], typical = null;
   const hint = async () => {
     const p = findProduct(form.product.value);
     if (!p) { $('#avail').textContent = ''; return; }
@@ -841,6 +845,7 @@ function movementDialog(kind, presetPid, presetLot) {
   const fillLots = async () => {
     const p = findProduct(form.product.value);
     detail = p ? await api('/stock/detail?product_id=' + p.id) : [];
+    typical = p ? await api('/ml/typical?product_id=' + p.id).catch(() => null) : null;
     $('#lots').innerHTML = detail.filter(r => r.lot).map(r => `<option value="${esc(r.lot)}">${esc(r.location)}: ${fmt(r.qty)}</option>`).join('');
     fifo();
   };
@@ -923,7 +928,7 @@ async function viewInsights() {
       ${list.map(i => `<tr data-open="${i.id}"><td><div class="sku">${esc(i.sku)}</div><div class="sub">${esc(i.name)}</div></td>
         <td data-label="Këshilla"><span class="pill ${INS[i.status][0]}">${INS[i.status][1]}</span></td>
         <td data-label="Në stok" class="num"><span class="qty">${fmt(i.on_hand)}</span><span class="unit">${esc(UNIT(i.unit))}</span>${i.on_order ? `<div class="sub">+${fmt(i.on_order)} në porosi</div>` : ''}</td>
-        <td data-label="Përdorim në ditë" class="num">${rate(i.avg_daily)}${i.trend_pct ? `<div class="sub" title="4 javët e fundit krahasuar me 4 javët paraprake">${i.trend_pct > 0 ? '▲' : '▼'} ${Math.abs(i.trend_pct)}%</div>` : ''}</td>
+        <td data-label="Përdorim në ditë" class="num" title="${i.method && i.method !== 'average' ? 'Parashikim i mësuar' : 'Mesatarja e periudhës'}">${rate(i.avg_daily)}${i.method && i.method !== 'average' ? '<div class="sub">ML</div>' : ''}${i.trend_pct ? `<div class="sub" title="4 javët e fundit krahasuar me 4 javët paraprake">${i.trend_pct > 0 ? '▲' : '▼'} ${Math.abs(i.trend_pct)}%</div>` : ''}</td>
         <td data-label="Mjafton për" class="num">${days(i.cover_days)}${i.stockout_date ? `<div class="sub">until ${shortDate(i.stockout_date)}</div>` : ''}</td>
         <td data-label="30 ditët e fundit">${spark(i.spark)}</td>
         <td data-label="Riporosit te" class="num">${i.avg_daily ? fmt(i.reorder_point) : '—'}<div class="sub" title="${{ actual: 'Koha reale e furnitorit, nga porositë e pranuara', supplier: 'Koha e shënuar te furnitori', default: 'Koha e përgjithshme e furnizimit (sipër)' }[i.lead_source]}">furnizimi ${i.lead_days} d${i.lead_source === 'actual' ? ' (reale)' : i.lead_source === 'supplier' ? ' (furnitori)' : ''}</div></td>
@@ -1762,7 +1767,7 @@ async function viewSuppliers() {
       ${list.map(s => `<tr class="${s.active ? '' : 'dim'}" ${isAdmin() ? `data-open="${s.id}"` : ''}><td><span class="strong">${esc(s.name)}</span>${s.active ? '' : ' <span class="pill off">Joaktiv</span>'}${s.note ? `<div class="sub">${esc(s.note)}</div>` : ''}</td>
         <td data-label="Kontakti" class="small">${[s.contact, s.phone, s.email].filter(Boolean).map(esc).join(' · ') || '—'}</td>
         <td data-label="Koha e planifikuar" class="num">${s.lead_days != null ? days(s.lead_days) : '—'}</td>
-        <td data-label="Koha reale" class="num" title="Nga data e porosisë deri te pranimi i plotë">${s.actual_lead_days != null ? `${days(Math.round(s.actual_lead_days))}<div class="sub">${s.deliveries} ${s.deliveries === 1 ? 'porosi' : 'porosi'}, më e gjata ${days(s.actual_lead_max)}</div>` : '—'}</td>
+        <td data-label="Koha reale" class="num" title="Nga data e porosisë deri te pranimi i plotë">${s.actual_lead_days != null ? `${days(Math.round(s.actual_lead_days))}${s.lead_sd != null ? ` ± ${fmt(s.lead_sd)}` : ''}<div class="sub">${s.deliveries} porosi, më e gjata ${days(s.actual_lead_max)}</div>` : '—'}</td>
         <td data-label="Porosi të hapura" class="num">${s.open_orders || '—'}</td>
         <td class="rowacts">${isAdmin() ? `<button class="link" onclick="supplierDialog(${s.id})">Ndrysho</button>` : ''}</td></tr>`).join('')}</tbody></table>`
       : `<div class="empty"><b>Ende pa furnitorë</b>${isAdmin() ? 'Shtoni furnitorët para se të krijoni porosi blerjeje.' : ''}</div>`}</section>
@@ -1995,7 +2000,8 @@ const blindQty = r => state.settings?.blind_counts && !isAdmin() ? '<span class=
 
 /* ---------- customers ---------- */
 async function viewAnCustomers() {
-  const f = state.af, d = await api('/analytics/customers?' + afQuery(f)), s = d.summary;
+  const f = state.af, [d, rhythm] = await Promise.all([api('/analytics/customers?' + afQuery(f)), api('/ml/customers').catch(() => [])]), s = d.summary;
+  const lateC = rhythm.filter(c => c.status === 'late');
   $('#view').innerHTML = phead('Klientët', 'Kërkesa sipas klientit, krahasuar me periudhën e mëparshme', csvBtn) + afBar(f) + `
     <div class="strip" style="--n:4">
       <div><div class="v">${s.customers}</div><div class="l">Klientë me dalje në periudhë</div></div>
@@ -2003,6 +2009,7 @@ async function viewAnCustomers() {
       <div class="${s.with_customer_pct != null && s.with_customer_pct < 50 ? 'warn' : ''}"><div class="v">${s.with_customer_pct == null ? '—' : fmt(s.with_customer_pct) + '%'}</div><div class="l">E vlerës me klient të shënuar</div></div>
       <div class="${s.dropping ? 'bad' : ''}"><div class="v">${s.dropping}</div><div class="l">Klientë që marrin shumë më pak (−30% e më shumë)</div></div>
     </div>
+    ${lateC.length ? `<div class="note">${lateC.length === 1 ? 'Një klient vonon' : `${lateC.length} klientë vonojnë`} porosinë sipas ritmit të tyre: ${lateC.slice(0, 5).map(c => `<b>${esc(c.name)}</b> (vonë ${days(c.days_late)})`).join(', ')}${lateC.length > 5 ? '…' : ''}. <button class="link" onclick="go('an-ml')">Shiko të gjithë</button></div>` : ''}
     <section class="panel tablewrap">${d.customers.length ? `<table class="cards"><thead><tr><th>Klienti</th><th class="num">Vlera</th><th class="num">Periudha para</th><th class="num">Ndryshimi</th><th class="num">Pjesa</th><th>Merr më shumë</th><th>Dalja e fundit</th><th></th></tr></thead><tbody>
       ${d.customers.map(c => `<tr class="${c.id ? '' : 'dim'}"><td><span class="strong">${esc(c.name)}</span>${c.dropping ? ' <span class="pill out">Po bie</span>' : ''}<div class="sub">${c.lines} dalje, ${c.products} artikuj</div></td>
         <td data-label="Vlera" class="num strong">${money(c.value)}</td><td data-label="Periudha para" class="num muted">${money(c.prev_value)}</td>
@@ -2048,6 +2055,7 @@ async function viewSettings() {
     <section class="panel"><div class="ph"><h2>Kostot dhe çmimet</h2></div><form id="setcost">
       <div class="two"><div class="field"><label>Toleranca: shëno artikujt kur kostoja reale ose norma sot ndryshon mbi %</label><input name="cost_tolerance_pct" type="number" min="0" step="any" value="${esc(s.cost_tolerance_pct)}"></div>
         <div class="field"><label>Marzha e parazgjedhur për listat e çmimeve, %</label><input name="default_margin_pct" type="number" min="0" max="90" step="any" value="${esc(s.default_margin_pct)}"></div></div>
+      <div class="field row"><input type="checkbox" id="mlon" ${on('ml_forecast')}><label for="mlon">Riporositja përdor parashikimin e mësuar (ML) për artikujt me 20+ javë histori</label></div>
       <button class="btn primary">Ruaj</button></form></section>
     <section class="panel"><div class="ph"><h2>Prodata</h2></div>
       <p>Sinkronizimi automatik pret dokumentacionin e API-së së Prodata. Deri atëherë: shkarkoni lëvizjet që nuk janë futur ende në Prodata, futini atje, pastaj shënojini si të futura.</p>
@@ -2060,7 +2068,7 @@ async function viewSettings() {
   </div>`;
   const save = async body => { try { await api('/admin/settings', { method: 'PUT', body }); toast('Cilësimet u ruajtën'); state.baseAt = 0; await loadBase(true); } catch (e) { toast(e.message); } };
   $('#setcount').onsubmit = e => { e.preventDefault(); const f = e.target; save({ blind_counts: $('#blind').checked, approval_value: f.approval_value.value, approval_pct: f.approval_pct.value }); };
-  $('#setcost').onsubmit = e => { e.preventDefault(); save({ cost_tolerance_pct: e.target.cost_tolerance_pct.value, default_margin_pct: e.target.default_margin_pct.value }); };
+  $('#setcost').onsubmit = e => { e.preventDefault(); save({ cost_tolerance_pct: e.target.cost_tolerance_pct.value, default_margin_pct: e.target.default_margin_pct.value, ml_forecast: $('#mlon').checked }); };
   $('#setnotify').onsubmit = e => { e.preventDefault(); save({ daily_alerts: $('#daily').checked, weekly_report: $('#weekly').checked, error_alerts: $('#erral').checked, alert_hour: e.target.alert_hour.value }); };
   const send = what => async e => {
     e.target.disabled = true;
@@ -2550,11 +2558,72 @@ function enhanceTables(root = $('#view')) {
 }
 new MutationObserver(() => enhanceTables()).observe($('#view'), { childList: true, subtree: true });
 
+/* ---------- learned forecasts (ML) ---------- */
+const PATTERN_PILL = { smooth: 'ok', erratic: 'low', intermittent: 'info', lumpy: 'out', none: 'off' };
+async function viewAnML() {
+  const [d, cust] = await Promise.all([api('/ml/forecasts'), api('/ml/customers')]), s = d.summary;
+  state.rowOpen = id => mlDialog(+id);
+  const late = cust.filter(c => c.status === 'late').slice(0, 20);
+  $('#view').innerHTML = phead('Parashikimi (ML)', 'Për çdo artikull, metoda që parashikoi më mirë të kaluarën e tij', '') + `
+    <div class="strip" style="--n:4">
+      <div><div class="v">${s.modeled} / ${s.products}</div><div class="l">Artikuj me model (${s.limited} me pak histori, < 20 javë)</div></div>
+      <div><div class="v">${s.median_accuracy == null ? '—' : fmt(s.median_accuracy) + '%'}</div><div class="l">Saktësia tipike, 4 javë përpara</div></div>
+      <div class="${s.median_gain_pct > 0 ? '' : 'warn'}"><div class="v">${s.median_gain_pct == null ? '—' : (s.median_gain_pct > 0 ? '−' : '+') + fmt(Math.abs(s.median_gain_pct)) + '%'}</div><div class="l">Gabimi krahasuar me metodën e thjeshtë</div></div>
+      <div><div class="v">${d.in_use ? 'Po' : 'Jo'}</div><div class="l">${d.in_use ? 'Riporositja përdor këtë parashikim' : 'Riporositja përdor mesataren (ndryshohet te Cilësimet)'}</div></div>
+    </div>
+    <div class="filters">${Object.entries(s.by_pattern).map(([k, n]) => `<span class="pill ${PATTERN_PILL[k]}" title="Modeli i kërkesës">${esc(d.patterns[k])}: ${n}</span>`).join(' ')}
+      <span class="sp"></span>${Object.entries(s.by_model).sort((a, b) => b[1] - a[1]).map(([k, n]) => `<span class="tag">${esc(d.models[k])}: ${n}</span>`).join(' ')}</div>
+    <section class="panel tablewrap"><table class="cards" data-key="ml"><thead><tr><th>Artikulli</th><th>Kërkesa</th><th>Metoda</th><th class="num">Saktësia</th><th class="num">4 javët e ardhshme</th><th class="num">30 ditë</th><th class="num">Gabimi vs. e thjeshta</th></tr></thead><tbody>
+      ${d.products.map(r => `<tr data-open="${r.id}"><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
+        <td data-label="Kërkesa"><span class="pill ${PATTERN_PILL[r.pattern]}">${esc(d.patterns[r.pattern])}</span></td>
+        <td data-label="Metoda" class="small">${r.limited ? '<span class="muted">Pak histori: mesatarja</span>' : esc(d.models[r.model])}</td>
+        <td data-label="Saktësia" class="num" data-sort="${r.accuracy ?? ''}">${r.accuracy == null ? '—' : fmt(r.accuracy) + '%'}</td>
+        <td data-label="4 javët e ardhshme" class="num" data-sort="${r.next4}"><span class="qty">${fmt(r.next4)}</span><span class="unit">${esc(UNIT(r.unit))}</span>${r.range ? `<div class="sub">${fmt(r.range[0])} – ${fmt(r.range[1])}</div>` : ''}</td>
+        <td data-label="30 ditë" class="num" data-sort="${r.next30}">${fmt(r.next30)}</td>
+        <td data-label="Gabimi vs. e thjeshta" class="num" data-sort="${r.gain_pct ?? ''}">${r.gain_pct == null ? '—' : r.gain_pct > 0 ? `<span class="in">−${r.gain_pct}%</span>` : r.gain_pct < 0 ? `+${-r.gain_pct}%` : '='}</td></tr>`).join('')}</tbody></table></section>
+    ${late.length ? `<section class="panel" style="margin-top:14px"><div class="ph"><h2>Klientë që vonojnë porosinë${late.length === 20 ? ' (20 më të vonuarit)' : ''}</h2></div><div class="tablewrap"><table class="cards" data-key="ml-customers"><thead><tr><th>Klienti</th><th class="num">Zakonisht çdo</th><th>Porosia e fundit</th><th>Pritej më</th><th>Statusi</th></tr></thead><tbody>
+      ${late.map(c => `<tr><td class="strong">${esc(c.name)}<div class="sub">${c.orders} porosi</div></td><td data-label="Zakonisht çdo" class="num" data-sort="${c.usual_gap}">${days(Math.round(c.usual_gap))}${c.spread ? `<div class="sub">± ${fmt(c.spread)}</div>` : ''}</td>
+        <td data-label="Porosia e fundit" data-sort="${c.last}">${dmy(c.last)}</td><td data-label="Pritej më" data-sort="${c.next_due}">${dmy(c.next_due)}</td>
+        <td data-label="Statusi" data-sort="${c.days_late}">${c.status === 'late' ? `<span class="pill out">Vonë ${days(c.days_late)}</span>` : '<span class="pill low">Pritet këto ditë</span>'}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+    <details class="how"><summary>Si funksionon</summary><ul>
+      <li>Për çdo artikull merret kërkesa javore (daljet) e deri në 2 viteve. Shtatë metoda parashikimi provohen <b>në të kaluarën e vetë artikullit</b>: në 12 javë të ndryshme, secila parashikon 4 javët pasuese pa i parë, dhe gabimi i saj matet me atë që ndodhi realisht. Fiton metoda me gabimin më të vogël (kur dy janë brenda 5%, fiton më e thjeshta).</li>
+      <li><b>Saktësia</b> = 100% − gabimi i përgjithshëm në ato prova. <b>Gabimi vs. e thjeshta</b> krahason me zbutjen eksponenciale që përdorej më parë: −40% do të thotë 40% më pak gabim.</li>
+      <li><b>Kërkesa</b>: e rregullt, e ndryshueshme, e herëpashershme (javë pa asgjë, pastaj porosi) ose me kokrra (e herëpashershme dhe e ndryshueshme). Për dy të fundit, Croston dhe TSB zakonisht janë më të sakta se mesataret.</li>
+      <li>Kur kjo është e ndezur te Cilësimet, riporositja përdor këtë parashikim dhe gabimin e tij për stokun e sigurisë, si dhe sa ndryshon koha e furnizimit të furnitorit. Artikujt me më pak se 20 javë histori mbeten te mesatarja.</li>
+      <li><b>Klientët që pritet të porosisin</b>: nga ritmi i porosive të secilit (së paku 4 porosi). Shënohet "vonë" kur kalon më shumë se ndryshimi i zakonshëm i atij klienti.</li></ul></details>`;
+}
+async function mlDialog(pid) {
+  const d = await api('/ml/product/' + pid), r = d.result, p = d.product;
+  if (!r) return toast('Ky artikull ende nuk ka histori daljesh');
+  const hist = r.history, fc = r.forecast, all = [...hist, ...fc];
+  const W = 760, H = 200, pad = 28, max = Math.max(1, ...all, r.range ? r.range[1] / 4 : 0);
+  const x = i => pad + i * (W - pad - 8) / Math.max(1, all.length - 1), y = v => H - 20 - v / max * (H - 36);
+  const line = (vals, off) => vals.map((v, i) => `${x(i + off).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const band = r.range ? (() => { const lo = r.range[0] / 4, hi = r.range[1] / 4, a = x(hist.length - 1), b = x(all.length - 1);
+    return `<polygon points="${a},${y(hist[hist.length - 1])} ${b},${y(hi)} ${b},${y(lo)}" fill="var(--accent)" opacity=".12"/>`; })() : '';
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<form method="dialog"><h2>Parashikimi · ${esc(p.sku)}</h2>
+    <p class="muted" style="margin:-6px 0 10px">${esc(p.name)} · kërkesa ${esc(d.patterns[r.pattern])} · ${r.limited ? 'pak histori, mesatarja' : `metoda: <b>${esc(d.models[r.model])}</b>, saktësia ${r.accuracy == null ? '—' : fmt(r.accuracy) + '%'}`}</p>
+    <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Kërkesa javore dhe parashikimi">
+      <line x1="${pad}" x2="${W - 8}" y1="${H - 20}" y2="${H - 20}" stroke="var(--line)"/>
+      <text x="4" y="${y(max) + 4}" font-size="10" fill="var(--faint)">${fmt(Math.round(max))}</text>
+      ${band}<polyline points="${line(hist, 0)}" fill="none" stroke="var(--navy)" stroke-width="1.5"/>
+      <polyline points="${x(hist.length - 1)},${y(hist[hist.length - 1])} ${line(fc, hist.length)}" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="5 3"/>
+      <text x="${x(hist.length) - 4}" y="14" font-size="10" fill="var(--ok)" text-anchor="end">sot</text>
+      <line x1="${x(hist.length - 1)}" x2="${x(hist.length - 1)}" y1="18" y2="${H - 20}" stroke="var(--line)" stroke-dasharray="2 3"/></svg>
+    <div class="legend"><span><i style="background:var(--navy)"></i>Daljet javore, ${hist.length} javët e fundit</span><span><i style="background:var(--ok)"></i>Parashikimi, 4 javë</span>${r.range ? `<span>Diapazoni i mundshëm: ${fmt(r.range[0])} – ${fmt(r.range[1])} ${esc(UNIT(p.unit))}</span>` : ''}</div>
+    ${Object.keys(r.scores).length ? `<h3 class="small" style="margin:14px 0 6px">Gabimi mesatar i secilës metodë në prova (4 javë)</h3><div class="panel tablewrap"><table><tbody>
+      ${Object.entries(r.scores).sort((a, b) => a[1] - b[1]).map(([k, v]) => `<tr${k === r.model ? ' class="strong"' : ''}><td>${esc(d.models[k])}${k === r.model ? ' ✓' : ''}</td><td class="num">${fmt(v)} ${esc(UNIT(p.unit))}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    <div class="actions"><button type="button" class="btn" onclick="$('#dlg').close();openProduct(${p.id})">Analiza e artikullit</button><button class="btn primary">Mbyll</button></div></form>`;
+  wideDialog();
+  if (!dlg.open) dlg.showModal();
+}
+
 const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
   'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
   purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups, counting: viewCounting, 'an-customers': viewAnCustomers,
-  settings: viewSettings, audit: viewAudit, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
+  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

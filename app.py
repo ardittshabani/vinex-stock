@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import sqlite3
+import statistics
 import threading
 import time
 import uuid
@@ -26,6 +27,7 @@ import backup
 import costing
 import insights
 import migrations
+import ml
 import notify
 import prodata
 import xlsx
@@ -683,6 +685,7 @@ SETTING_DEFAULTS = {
     "error_alerts": "1",        # alert on unexpected server errors
     "cost_tolerance_pct": "10", # flag products whose real cost is this far from the standard cost
     "default_margin_pct": "25", # margin (% of the selling price) suggested for new price lists
+    "ml_forecast": "1",         # reorder advice uses the learned forecast where a product has enough history
 }
 
 
@@ -1512,7 +1515,8 @@ def insights_params():
 def get_insights():
     db = get_db()
     lead, window = insights_params()
-    return jsonify(insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db)))
+    return jsonify(insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db),
+                                    learned=learned_for_advice(db)))
 
 
 @app.get("/api/insights/value")
@@ -1591,7 +1595,8 @@ def analytics_stocktake():
 def export_insights():
     db = get_db()
     lead, window = insights_params()
-    data = insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db))
+    data = insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db),
+                            learned=learned_for_advice(db))
     label = {"order_now": "Porosit tani", "watch": "Porosit së shpejti", "ok": "Mjafton", "no_demand": "Pa kërkesë"}
     rows = [[i["sku"], i["name"], UNIT_SQ.get(i["unit"], i["unit"]), label[i["status"]], i["on_hand"], i["on_order"], i["lead_days"], i["avg_daily"], i["cover_days"],
              i["stockout_date"], i["reorder_point"], i["safety_stock"], i["order_qty"], i["forecast_30d"],
@@ -1799,7 +1804,8 @@ def supplier_lead_times(db):
         ds = actual.get(s_["id"])
         if ds:
             avg = sum(ds) / len(ds)
-            out[s_["id"]] = {"days": max(1, math.ceil(avg)), "source": "actual", "avg": round(avg, 1), "max": round(max(ds)), "n": len(ds)}
+            out[s_["id"]] = {"days": max(1, math.ceil(avg)), "source": "actual", "avg": round(avg, 1), "max": round(max(ds)), "n": len(ds),
+                             "sd": round(statistics.pstdev(ds), 1) if len(ds) >= 3 else None}   # spread: safety stock
         elif s_["lead_days"]:
             out[s_["id"]] = {"days": s_["lead_days"], "source": "supplier", "avg": None, "max": None, "n": 0}
     return out
@@ -1819,7 +1825,7 @@ def list_suppliers():
     for r in rows:
         lt = leads.get(r["id"]) or {}
         out.append({**dict(r), "actual_lead_days": lt.get("avg"), "actual_lead_max": lt.get("max"), "deliveries": lt.get("n", 0),
-                    "lead_used": lt.get("days")})
+                    "lead_used": lt.get("days"), "lead_sd": lt.get("sd")})
     return jsonify(out)
 
 
@@ -2489,6 +2495,76 @@ def export_costing():
 
 
 
+# ---------------------------------------------------------------- learned forecasts (ml.py)
+_ml_memo = {}
+
+
+def learned_forecasts(db):
+    """ml.forecasts for every product, computed once per data version and day (about 1 s on 200,000 movements)."""
+    key = (current_version(db), date.today().isoformat())
+    with _cache_lock:
+        hit = _ml_memo.get("forecasts")
+    if hit and hit[0] == key:
+        return hit[1]
+    result = ml.forecasts(db)
+    with _cache_lock:
+        _ml_memo["forecasts"] = (key, result)
+    return result
+
+
+def learned_for_advice(db):
+    return learned_forecasts(db) if get_setting(db, "ml_forecast") == "1" else None
+
+
+@app.get("/api/ml/forecasts")
+@cached(stale_ok=True)
+def ml_forecasts():
+    db = get_db()
+    f = learned_forecasts(db)
+    rows = []
+    for p in db.execute("SELECT id, sku, name, category, unit FROM products WHERE active=1 ORDER BY sku"):
+        r = f.get(p["id"])
+        if not r:
+            continue
+        rows.append({**dict(p), **{k: r[k] for k in ("model", "pattern", "accuracy", "mae", "baseline_mae", "range", "limited", "weeks", "daily")},
+                     "next4": round(sum(r["forecast"]), 1), "next30": round(r["daily"] * 30, 1),
+                     "gain_pct": round((1 - r["mae"] / r["baseline_mae"]) * 100) if r["mae"] is not None and r["baseline_mae"] else None})
+    modeled = [r for r in rows if not r["limited"]]
+    acc = [r["accuracy"] for r in modeled if r["accuracy"] is not None]
+    gains = [r["gain_pct"] for r in modeled if r["gain_pct"] is not None]
+    count = lambda k: {v: sum(1 for r in modeled if r[k] == v) for v in sorted({r[k] for r in modeled})}
+    return jsonify(products=rows, models=ml.MODEL_NAMES, patterns=ml.PATTERN_NAMES, in_use=get_setting(db, "ml_forecast") == "1",
+                   summary={"products": len(rows), "modeled": len(modeled), "limited": len(rows) - len(modeled),
+                            "median_accuracy": statistics.median(acc) if acc else None,
+                            "median_gain_pct": statistics.median(gains) if gains else None,
+                            "by_model": count("model"), "by_pattern": count("pattern")})
+
+
+@app.get("/api/ml/product/<int:pid>")
+def ml_product(pid):
+    db = get_db()
+    r = learned_forecasts(db).get(pid)
+    p = db.execute("SELECT id, sku, name, unit FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        raise ApiError("Artikulli nuk u gjet", 404)
+    return jsonify(product=dict(p), result=r, models=ml.MODEL_NAMES, patterns=ml.PATTERN_NAMES)
+
+
+@app.get("/api/ml/typical")
+def ml_typical():
+    """Usual issue / receipt sizes of a product, for the "unusual quantity" check while booking."""
+    pid = request.args.get("product_id", type=int)
+    if not pid:
+        raise ApiError("product_id mungon")
+    return jsonify(ml.typical_quantities(get_db(), pid))
+
+
+@app.get("/api/ml/customers")
+@cached(stale_ok=True)
+def ml_customers():
+    return jsonify(ml.customer_rhythm(get_db()))
+
+
 # ---------------------------------------------------------------- customers
 @app.get("/api/customers")
 def list_customers():
@@ -2710,7 +2786,7 @@ def update_settings():
     for k, v in d.items():
         if k not in SETTING_DEFAULTS:
             raise ApiError(f"Cilësim i panjohur: {k}")
-        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts"):
+        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts", "ml_forecast"):
             v = "1" if v in (True, 1, "1", "true") else "0"
         elif k == "alert_hour":
             v = str(int(num(v, "Ora", 0, places=0)))
@@ -2807,7 +2883,7 @@ def weekly_report(db):
     """Monday summary for management."""
     from html import escape
     stock = stock_summary(db)
-    data = insights.compute(db, stock, supplier_lead=supplier_lead_times(db))
+    data = insights.compute(db, stock, supplier_lead=supplier_lead_times(db), learned=learned_for_advice(db))
     order = [i for i in data["items"] if i["status"] == "order_now" and i["order_qty"]]
     low = [s_ for s_ in stock if s_["min_stock"] > 0 and s_["status"] != "ok"]
     week_ago = (date.today() - timedelta(days=7)).isoformat()
@@ -2927,6 +3003,7 @@ def start_maintenance():
                 last = json.loads(get_setting(db, "balances_check") or "null")
                 if datetime.now().hour >= 2 and (not last or last["at"][:10] != date.today().isoformat()):
                     run_balance_check(db)
+                learned_forecasts(db)          # keep the learned forecasts ready, so the ML page opens at once
             except Exception as e:
                 print(f"[maintenance] failed: {e}", flush=True)
             finally:

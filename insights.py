@@ -51,9 +51,11 @@ def _classify_abc(items):
         i["abc"] = "A" if before < 0.8 else "B" if before < 0.95 else "C"
 
 
-def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
+def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None, learned=None):
     """supplier_lead: {supplier_id: {"days", "source"}}. A product with a main supplier uses that supplier's
-    lead time (its real one once it has delivered orders in full); the others use lead_days."""
+    lead time (its real one once it has delivered orders in full); the others use lead_days.
+    learned: {product_id: ml forecast}. Where a product has enough history, its demand rate and the spread used
+    for safety stock come from the method that forecast its own past best (ml.py) instead of the plain average."""
     today = today or date.today()
     start = today - timedelta(days=window - 1)
     s_iso = start.isoformat()
@@ -87,7 +89,13 @@ def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
 
         sl = (supplier_lead or {}).get(s.get("supplier_id"))
         lead, lead_source = (sl["days"], sl["source"]) if sl else (lead_days, "default")
-        safety = Z_95 * sd * math.sqrt(lead)
+        lead_sd = (sl or {}).get("sd") or 0                     # how much this supplier's delivery time varies
+        method = "average"
+        ml = (learned or {}).get(s["id"])
+        if ml and not ml["limited"] and ml["sd_daily"] is not None:
+            mean, sd, method = ml["daily"], ml["sd_daily"], ml["model"]
+        # safety stock covers both demand varying during the lead time and the lead time itself varying
+        safety = Z_95 * math.sqrt(lead * sd ** 2 + (mean * lead_sd) ** 2)
         rop = mean * lead + safety
         cover = max(on_hand, 0) / mean if mean > 0 else None
         order_up_to = rop + mean * ORDER_CYCLE_DAYS
@@ -108,6 +116,8 @@ def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
             cv = statistics.pstdev(weekly) / statistics.mean(weekly)
             xyz = "X" if cv < 0.5 else "Y" if cv < 1.0 else "Z"
         forecast = round(_ses(weekly) * 30 / 7) if len(weekly) >= 4 else None
+        if ml and not ml["limited"]:
+            forecast = round(ml["daily"] * 30)
         trend = None
         if n >= 56:
             last, prev = sum(daily[-28:]), sum(daily[-56:-28])
@@ -117,7 +127,8 @@ def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
         spark = ([0] * max(0, 30 - n) + daily)[-30:]
         items.append({
             "id": s["id"], "sku": s["sku"], "name": s["name"], "category": s["category"], "unit": s["unit"],
-            "on_hand": on_hand, "on_order": on_order, "lead_days": lead, "lead_source": lead_source,
+            "on_hand": on_hand, "on_order": on_order, "lead_days": lead, "lead_source": lead_source, "lead_sd": lead_sd,
+            "method": method,
             "supplier_id": s.get("supplier_id"), "min_stock": s["min_stock"], "unit_cost": cost,
             "avg_daily": round(mean, 2), "cover_days": None if cover is None else round(cover),
             "stockout_date": None if cover is None or cover > 730 else (today + timedelta(days=int(cover))).isoformat(),

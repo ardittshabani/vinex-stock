@@ -1607,3 +1607,98 @@ class MigrationTests(unittest.TestCase):
         parts = stock.migrations.statements("CREATE TABLE a(x); CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END; SELECT 3;")
         self.assertEqual(len(parts), 3)
         self.assertTrue(parts[1].startswith("CREATE TRIGGER") and parts[1].endswith("END;"))
+
+
+class MLTests(unittest.TestCase):
+    """Learned forecasts: method selection by backtesting, demand patterns, usual quantities, customer rhythm."""
+
+    def test_each_kind_of_demand_gets_a_fitting_method(self):
+        import math, random
+        rnd = random.Random(3)
+        smooth = [100 + rnd.gauss(0, 8) for _ in range(80)]
+        interm = [rnd.choice([0, 0, 0, 300 + rnd.gauss(0, 10)]) for _ in range(80)]
+        trend = [50 + 3 * i + rnd.gauss(0, 5) for i in range(80)]
+        season = [100 + 80 * math.sin(2 * math.pi * i / 52) + rnd.gauss(0, 4) for i in range(104)]
+        r = stock.ml.select(smooth)
+        self.assertEqual((r["pattern"], r["model"]), ("smooth", "ma8"))
+        self.assertGreater(r["accuracy"], 90)
+        r = stock.ml.select(interm)
+        self.assertEqual(r["pattern"], "intermittent")
+        self.assertNotEqual(r["model"], "snaive")                          # no lucky copy of last year without a yearly pattern
+        self.assertGreater(sum(r["forecast"]), 150)                        # and never "nothing will be needed"
+        r = stock.ml.select(trend)
+        self.assertEqual(r["model"], "holt")
+        self.assertLess(r["mae"], r["baseline_mae"])
+        r = stock.ml.select(season)
+        self.assertEqual(r["model"], "snaive")
+        self.assertLessEqual(r["range"][0], sum(r["forecast"]))
+        self.assertGreaterEqual(r["range"][1], sum(r["forecast"]))
+        self.assertTrue(stock.ml.select([5.0] * 10)["limited"])           # short history: plain average, flagged
+
+    def test_patterns(self):
+        self.assertEqual(stock.ml.pattern([10, 11, 9, 10, 12, 10])[0], "smooth")
+        self.assertEqual(stock.ml.pattern([1, 40, 2, 60, 1, 90])[0], "erratic")
+        self.assertEqual(stock.ml.pattern([0, 0, 50, 0, 0, 52, 0, 0, 49])[0], "intermittent")
+        self.assertEqual(stock.ml.pattern([0, 0, 5, 0, 0, 90, 0, 0, 30])[0], "lumpy")
+        self.assertEqual(stock.ml.pattern([0, 0])[0], "none")
+
+    def _db_with_history(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.execute("INSERT INTO locations(name) VALUES ('Main')")
+        db.close()
+        c = client_as("admin", ADMIN_PW)
+        pid = c.post("/api/products", json={"sku": "ML-1", "name": "Bolt"}).get_json()["id"]
+        loc = c.get("/api/locations").get_json()[0]["id"]
+        cust = None
+        db = stock.connect()
+        db.execute("INSERT INTO customers(name) VALUES ('Weekly Ltd')")
+        cust = db.execute("SELECT id FROM customers").fetchone()[0]
+        db.execute("INSERT INTO movements(product_id, location_id, kind, qty, created_at) VALUES (?,?, 'IN', 100000, datetime('now','localtime','-400 days'))", (pid, loc))
+        for d in range(392, 20, -7):                                      # every week, 100 to the same customer; the last one 22 days ago
+            db.execute("INSERT INTO movements(product_id, location_id, kind, qty, customer_id, created_at) VALUES (?,?, 'OUT', -100, ?, datetime('now','localtime', ?))",
+                       (pid, loc, cust, f"-{d} days"))
+        db.close()
+        stock._cache.clear(); stock._ml_memo.clear()
+        return c, pid, loc
+
+    def test_endpoints_and_reorder_advice(self):
+        c, pid, loc = self._db_with_history()
+        d = c.get("/api/ml/forecasts").get_json()
+        row = d["products"][0]
+        self.assertFalse(row["limited"])
+        self.assertTrue(200 <= row["next4"] <= 400, row)                 # 100 a week until three weeks ago, nothing since
+        item = c.get("/api/insights").get_json()["items"][0]
+        self.assertNotEqual(item["method"], "average")                    # advice uses the learned forecast
+        c.put("/api/admin/settings", json={"ml_forecast": False})
+        item = c.get("/api/insights").get_json()["items"][0]
+        self.assertEqual(item["method"], "average")
+        c.put("/api/admin/settings", json={"ml_forecast": True})
+        detail = c.get(f"/api/ml/product/{pid}").get_json()
+        self.assertEqual(len(detail["result"]["history"]), 52)
+
+    def test_unusual_quantity_and_customer_rhythm(self):
+        c, pid, loc = self._db_with_history()
+        t = c.get(f"/api/ml/typical?product_id={pid}").get_json()
+        self.assertEqual(t["OUT"]["median"], 100)
+        self.assertGreater(t["OUT"]["warn_above"], 100)
+        self.assertLess(t["OUT"]["warn_above"], 1000)                     # 1000 instead of 100 would be flagged
+        self.assertIsNone(t["IN"]["warn_above"])                          # one receipt: too few to judge
+        cust = c.get("/api/ml/customers").get_json()[0]
+        self.assertEqual((cust["name"], cust["usual_gap"], cust["status"]), ("Weekly Ltd", 7, "late"))
+        self.assertGreater(cust["days_late"], 10)
+
+    def test_supplier_lead_time_spread_raises_safety_stock(self):
+        lead = {"days": 10, "source": "actual", "sd": 4}
+        stock_rows = [{"id": 1, "sku": "A", "name": "A", "category": "", "unit": "pcs", "total": 0, "on_order": 0, "min_stock": 0,
+                       "unit_cost": 1, "supplier_id": 7, "material_id": None, "material_per_1000": None}]
+        learned = {1: {"limited": False, "daily": 10.0, "sd_daily": 2.0, "model": "ma8"}}
+        db = stock.connect()
+        with_sd = stock.insights.compute(db, stock_rows, supplier_lead={7: lead}, learned=learned)["items"][0]
+        without = stock.insights.compute(db, stock_rows, supplier_lead={7: {**lead, "sd": None}}, learned=learned)["items"][0]
+        db.close()
+        self.assertEqual(without["safety_stock"], round(1.645 * (10 * 2.0 ** 2) ** 0.5))
+        self.assertEqual(with_sd["safety_stock"], round(1.645 * (10 * 2.0 ** 2 + (10 * 4) ** 2) ** 0.5))

@@ -25,6 +25,7 @@ import costing
 import insights
 import notify
 import prodata
+import xlsx
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("VINEX_STOCK_DB", os.path.join(BASE, "stock.db"))
@@ -1366,6 +1367,54 @@ def read_csv(payload):
     reader = csv.DictReader(io.StringIO(raw.lstrip("﻿")))
     reader.fieldnames = [(h or "").strip().lower() for h in (reader.fieldnames or [])]
     return reader
+
+
+# ---------------------------------------------------------------- product catalogue: CSV (re-importable) and Excel
+CATALOG_CSV = ["sku", "name", "category", "spec", "unit", "kg_per_1000", "min_stock", "unit_cost", "barcode", "prodata_code",
+               "material_sku", "material_per_1000", "supplier", "active", "on_hand"]
+
+
+def catalog_rows(db):
+    """Products for export, filtered like the page: category, q (text in SKU / name / spec / barcode), all=1 for inactive too."""
+    cat, q = request.args.get("category", "").strip(), request.args.get("q", "").strip().lower()
+    where, args = [], []
+    if request.args.get("all") != "1":
+        where.append("p.active=1")
+    if cat:
+        where.append("p.category=?")
+        args.append(cat)
+    rows = db.execute(
+        """SELECT p.*, m.sku AS material_sku, s.name AS supplier,
+                  COALESCE((SELECT SUM(qty) FROM movements WHERE product_id=p.id), 0) AS on_hand
+           FROM products p LEFT JOIN products m ON m.id=p.material_id LEFT JOIN suppliers s ON s.id=p.supplier_id"""
+        + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY p.category, p.sku", args).fetchall()
+    if q:
+        rows = [r for r in rows if q in " ".join(str(r[k] or "") for k in ("sku", "name", "spec", "barcode", "prodata_code")).lower()]
+    return rows
+
+
+@app.get("/api/export/products.csv")
+def export_products_csv():
+    """Same columns as the product import (plus active and on_hand, which the import ignores): edit and import back."""
+    rows = [[r["sku"], r["name"], r["category"], r["spec"], r["unit"], r["kg_per_1000"] if r["kg_per_1000"] is not None else "",
+             r["min_stock"], r["unit_cost"] if r["unit_cost"] is not None else "", r["barcode"] or "", r["prodata_code"] or "",
+             r["material_sku"] or "", r["material_per_1000"] if r["material_per_1000"] is not None else "", r["supplier"] or "",
+             1 if r["active"] else 0, round(r["on_hand"], 3)] for r in catalog_rows(get_db())]
+    return csv_response(f"artikujt-{date.today().isoformat()}.csv", CATALOG_CSV, rows)
+
+
+@app.get("/api/export/products.xlsx")
+def export_products_xlsx():
+    header = ["Shifra", "Emërtimi", "Kategoria", "Specifikimi", "Njësia", "Pesha / 1.000 copë (kg)", "Stoku minimal", "Në stok",
+              "Kostoja për njësi (€)", "Kostoja standarde (€)", "Çmimi i shitjes (€)", "Barkodi", "Kodi Prodata", "Lënda e parë",
+              "Lënda për 1.000", "Furnitori", "Aktiv"]
+    rows = [[r["sku"], r["name"], r["category"], r["spec"], UNIT_SQ.get(r["unit"], r["unit"]), r["kg_per_1000"], r["min_stock"],
+             round(r["on_hand"], 3), r["unit_cost"], r["standard_cost"], r["sell_price"], r["barcode"], r["prodata_code"],
+             r["material_sku"], r["material_per_1000"], r["supplier"], bool(r["active"])] for r in catalog_rows(get_db())]
+    widths = [18, 32, 14, 26, 8, 12, 12, 12, 12, 12, 12, 16, 14, 16, 12, 20, 8]
+    return Response(xlsx.workbook("Artikujt", header, rows, widths),
+                    mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename=artikujt-{date.today().isoformat()}.xlsx"})
 
 
 @app.post("/api/import/products")

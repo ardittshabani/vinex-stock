@@ -9,6 +9,8 @@ os.environ["VINEX_STOCK_DB"] = _tmp.name
 os.environ["VINEX_ADMIN_PASSWORD"] = "test-admin-pw"
 os.environ["VINEX_BACKUP_HOURS"] = "0"          # no background thread in tests
 os.environ["VINEX_BACKUP_DIR"] = tempfile.mkdtemp()
+os.environ["VINEX_CACHE_REFRESH"] = "0"        # background refresh is tested on its own
+os.environ["VINEX_MAINTENANCE"] = "0"
 
 import app as stock  # noqa: E402  (must come after the env vars)
 import auth  # noqa: E402
@@ -1387,3 +1389,101 @@ class ProductExportTests(unittest.TestCase):
         self.assertIn("<v>1200.0</v>", sheet)                             # numbers stay numbers
         self.assertIn('<t xml:space="preserve">=OLD</t>', sheet)          # text, never a formula
         self.assertIn('<autoFilter ref="A1:Q4"/>', sheet)
+
+
+class PerformanceTests(unittest.TestCase):
+    """Running stock totals (stock_balances) and the analytics cache."""
+
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.execute("INSERT INTO locations(name) VALUES ('Main'),('Rack B')")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.pid = self.c.post("/api/products", json={"sku": "PF-1", "name": "Bolt", "unit_cost": 1}).get_json()["id"]
+        self.a, self.b = [l["id"] for l in self.c.get("/api/locations").get_json()]
+
+    def mv(self, **kw):
+        return self.c.post("/api/movements", json={"product_id": self.pid, "location_id": self.a, **kw})
+
+    def assert_totals_match_ledger(self):
+        db = stock.connect()
+        self.assertEqual(stock.check_balances(db), [])
+        db.close()
+
+    def test_totals_follow_every_kind_of_change(self):
+        self.mv(kind="IN", qty=100, lot="L1"); self.mv(kind="IN", qty=50, lot="L2"); self.mv(kind="IN", qty=7)
+        self.mv(kind="OUT", qty=30, lot="L1", customer="X")
+        self.mv(kind="TRANSFER", qty=20, lot="L2", to_location_id=self.b)
+        self.mv(kind="ADJUST", counted=40, lot="L1")
+        self.assert_totals_match_ledger()
+        mid = max(m["id"] for m in self.c.get("/api/movements").get_json() if m["kind"] == "TRANSFER_IN")
+        self.c.post(f"/api/movements/{mid}/reverse", json={})                           # both legs reversed
+        self.assert_totals_match_ledger()
+        self.c.post("/api/import/opening-stock", json={"csv": "sku,location,qty,lot,date\nPF-1,Rack B,5,L9,2025-12-31\n"})
+        self.assert_totals_match_ledger()
+        self.assertEqual(self.c.get(f"/api/availability?product_id={self.pid}&location_id={self.a}&lot=L1").get_json()["qty"], 40)
+        self.assertEqual(self.c.get("/api/stock").get_json()[0]["total"], 40 + 50 + 7 + 5)
+        db = stock.connect()                                                               # a direct UPDATE of the ledger is followed too
+        db.execute("UPDATE movements SET qty = qty + 1, lot = 'L7' WHERE id = (SELECT MIN(id) FROM movements)")
+        db.close()
+        self.assert_totals_match_ledger()
+        self.assertEqual(self.c.delete(f"/api/products/{self.pid}", json={"with_history": True}).status_code, 200)
+        db = stock.connect()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM stock_balances").fetchone()[0], 0)
+        db.close()
+
+    def test_check_finds_and_repairs_a_difference(self):
+        self.mv(kind="IN", qty=10)
+        db = stock.connect()
+        db.execute("UPDATE stock_balances SET qty = 999")                                  # simulate drift
+        db.close()
+        r = self.c.post("/api/admin/balances/check", json={}).get_json()
+        self.assertEqual((r["ok"], r["differences"], r["rebuilt"]), (False, 1, True))
+        self.assert_totals_match_ledger()
+        self.assertTrue(self.c.post("/api/admin/balances/check", json={}).get_json()["ok"])
+        self.assertTrue(self.c.post("/api/admin/balances/rebuild", json={}).get_json()["ok"])
+        self.assertFalse(self.c.get("/api/admin/balances").get_json()["last"]["rebuilt"])
+        db = stock.connect()
+        db.execute("UPDATE settings SET value = replace(value, '\"ok\": true', '\"ok\": false') WHERE key = 'balances_check'")
+        with stock.app.test_request_context():
+            msg = stock.daily_alerts(db)
+        db.close()
+        self.assertIn("diferenca mes totaleve", msg[1])                                    # the daily alert reports it once
+
+    def test_stale_analytics_served_then_refreshed(self):
+        self.mv(kind="IN", qty=10)
+        first = self.c.get("/api/insights").get_json()
+        self.mv(kind="OUT", qty=4)
+        old = (stock.REFRESH_IN_BACKGROUND, stock.STALE_SECONDS)
+        stock.REFRESH_IN_BACKGROUND, stock.STALE_SECONDS = True, 120
+        try:
+            stock._worker.append(None)                    # keep the real worker from starting: refresh by hand below
+            r = self.c.get("/api/insights")
+            self.assertEqual(r.headers.get("X-Vinex-Stale"), "1")
+            self.assertEqual(r.get_json()["items"][0]["on_hand"], first["items"][0]["on_hand"])
+            for key in list(stock._queued):
+                stock._compute(key)
+            r = self.c.get("/api/insights")
+            self.assertIsNone(r.headers.get("X-Vinex-Stale"))
+            self.assertEqual(r.get_json()["items"][0]["on_hand"], 6)
+            self.assertIsNone(self.c.get("/api/stock").headers.get("X-Vinex-Stale"))   # stock quantities are never stale
+        finally:
+            stock.REFRESH_IN_BACKGROUND, stock.STALE_SECONDS = old
+            stock._worker.clear()
+            stock._queued.clear()
+            while not stock._refresh_q.empty():
+                stock._refresh_q.get()
+
+    def test_server_timing_and_streamed_exports(self):
+        r = self.c.get("/api/stock")
+        self.assertTrue(r.headers["Server-Timing"].startswith("app;dur="))
+        self.mv(kind="IN", qty=3, lot="Ë-1")
+        r = self.c.get("/api/export/movements.csv", headers={"Accept-Encoding": "gzip"})
+        self.assertIsNone(r.headers.get("Content-Encoding"))                              # streamed, not compressed in one go
+        body = r.get_data(as_text=True)
+        self.assertTrue(body.startswith("﻿Data,"))
+        self.assertIn("Ë-1", body)

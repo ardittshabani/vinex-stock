@@ -172,6 +172,7 @@
   .polines input, .polines select { width:100%; min-width:0; } .polines .q { width:110px; } .polines .c { width:100px; }
   .polines .sub { font-size:10px; color:var(--muted); margin-top:2px; }
   .late { color:var(--out); font-weight:500; }
+  .statusbar .warn-s { color:#f0c36d; }
   svg.i.sm { width:11px; height:11px; vertical-align:-1px; }
   .kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:0 0 12px; }
   .kv dt { color:var(--muted); } .kv dd { margin:0; }
@@ -406,6 +407,7 @@ async function api(path, opts = {}) {
     throw new Error('Nuk ka lidhje me serverin. Kontrolloni rrjetin dhe provoni përsëri' + (opts.body?.client_id ? ' - nuk do të regjistrohet dy herë.' : '.'));
   }
   const data = await res.json().catch(() => ({}));
+  if (res.headers.get('X-Vinex-Stale')) state.stale = true;   // analytics from just before the last save, being recalculated
   if (res.status === 401 && path !== '/login') showLogin();
   if (!res.ok) { const err = new Error(data.error || res.statusText); err.data = data; throw err; }
   if (opts.method && opts.method !== 'GET') state.dirty = true;
@@ -504,10 +506,16 @@ async function loadBase(force) {
   [state.products, state.locations, state.stock, state.settings] = await Promise.all([api('/products?all=1'), api('/locations'), api('/stock'), api('/settings')]);
   state.baseAt = Date.now();
 }
-async function show(force) {
+async function show(force, retry = 0) {
   renderNav();
+  state.stale = false;
   try { await loadBase(force); await VIEWS[state.tab](); renderStatus(); }
   catch (e) { $('#view').innerHTML = `<div class="err" style="margin-top:14px">${esc(e.message)}</div>`; }
+  if (state.stale && retry < 3) {          // show the last figures now, the fresh ones in a moment
+    const tab = state.tab;
+    $('#statusbar').insertAdjacentHTML('afterbegin', '<span class="warn-s">Shifrat po përditësohen…</span>');
+    setTimeout(() => { if (state.tab === tab && !$('#dlg').open) show(false, retry + 1); }, 2500);
+  }
 }
 /* page frame: dark title strip (group, title, summary) and a tool bar for the page's actions */
 const phead = (title, sub, acts = '') => `<div class="titlebar"><span class="crumb">${esc(tabInfo(state.tab)?.[3] || '')}</span><h1>${title}</h1><span class="tsub">${sub || ''}</span></div>
@@ -1769,7 +1777,7 @@ async function traceDialog(lot) {
     ${canMove() ? `<div class="two" style="margin-top:8px"><div class="field"><label>Shto PDF ose foto (deri 10 MB)</label><input type="file" id="certfile" accept="application/pdf,image/jpeg,image/png,image/webp"></div>
       <div class="field"><label>Shënim (opsional)</label><input id="certnote" placeholder="p.sh. çertifikata e furnitorit"></div></div>
       <div class="hint" id="certmsg"></div>` : ''}
-    ${t.movements.length ? `<details class="how"><summary>Të gjitha lëvizjet (${t.movements.length})</summary><div class="tablewrap"><table class="cards"><tbody>${t.movements.map(m => `<tr>
+    ${t.movements.length ? `<details class="how"><summary>${t.movements_total > t.movements.length ? `${t.movements.length} lëvizjet e fundit nga ${t.movements_total}` : `Të gjitha lëvizjet (${t.movements.length})`}</summary><div class="tablewrap"><table class="cards"><tbody>${t.movements.map(m => `<tr>
       <td data-label="Kur" class="small muted">${esc(when(m.created_at))}</td><td>${kindCell(m)}</td><td data-label="Artikulli"><span class="sku">${esc(m.sku)}</span></td>
       <td data-label="Sasia" class="num"><span class="qty ${kindClass(m)}">${signed(m.qty)}</span></td><td data-label="Lokacioni">${esc(m.location)}</td>
       <td data-label="Referenca" class="small">${esc(m.reference)}${m.customer ? ' · ' + esc(m.customer) : ''}</td><td data-label="Nga" class="small">${esc(m.operator)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
@@ -1984,6 +1992,7 @@ async function viewSettings() {
       <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn" href="/api/prodata/pending.csv">${icon('download')}Shkarko CSV</a><button class="btn" id="pdmark" ${d.prodata_pending ? '' : 'disabled'}>Shëno të gjitha si të futura</button></div></section>
     <section class="panel"><div class="ph"><h2>Monitorimi</h2></div>
       <dl class="kv"><dt>Sentry (gabimet)</dt><dd>${status(d.sentry)}</dd><dt>Kopja jashtë serverit</dt><dd>${status(d.offsite)}</dd><dt>Kontrolli i shëndetit</dt><dd><code>/healthz</code></dd></dl>
+      <div id="balbox" class="small" style="margin:8px 0"></div>
       <p class="muted small">Sentry: vendosni <code>SENTRY_DSN</code> dhe instaloni <code>sentry-sdk[flask]</code>. Railway e kontrollon <code>/healthz</code> pas çdo publikimi (railway.json).</p></section>
   </div>`;
   const save = async body => { try { await api('/admin/settings', { method: 'PUT', body }); toast('Cilësimet u ruajtën'); state.baseAt = 0; await loadBase(true); } catch (e) { toast(e.message); } };
@@ -2001,6 +2010,15 @@ async function viewSettings() {
     dlg.innerHTML = `<form method="dialog"><h2>${esc(r.subject)}</h2><pre class="report">${esc(r.text)}</pre><div class="actions"><button class="btn primary">Mbyll</button></div></form>`;
     wideDialog(); dlg.showModal();
   };
+  const bal = async () => {
+    const b = await api('/admin/balances'), l = b.last;
+    $('#balbox').innerHTML = `<dl class="kv"><dt>Totalet e stokut</dt><dd>${l ? (l.ok ? `<span class="pill ok">Përputhen me historikun</span>` : `<span class="pill out">${l.differences} diferenca${l.rebuilt ? ', u rillogaritën' : ''}</span>`) + ` <span class="muted">${esc(when(l.at))}</span>` : '<span class="muted">Ende pa kontroll (bëhet çdo natë)</span>'}</dd>
+      <dt>Kërkesa të ngadalta, 24 orë</dt><dd>${b.slow_requests_24h}</dd></dl>
+      <button type="button" class="btn" id="balchk">Kontrollo tani</button> <button type="button" class="btn" id="balreb">Rillogarit nga historiku</button>`;
+    const act = a => async e => { e.target.disabled = true; try { const r = await api('/admin/balances/' + a, { method: 'POST', body: {} }); toast(r.ok ? 'Totalet përputhen me historikun' : `${r.differences} diferenca, u rillogaritën`); bal(); } catch (ex) { toast(ex.message); } };
+    $('#balchk').onclick = act('check'); $('#balreb').onclick = act('rebuild');
+  };
+  bal();
   $('#pdmark').onclick = async () => {
     const last = (await api('/movements?limit=1'))[0];
     if (!last || !confirm(`Të shënohen si të futura në Prodata të gjitha lëvizjet deri te #${last.id}? Bëjeni pasi t'i keni futur.`)) return;

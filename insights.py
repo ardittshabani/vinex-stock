@@ -62,7 +62,7 @@ def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
         "SELECT product_id, MIN(date(created_at)) AS d FROM movements GROUP BY product_id")}
     events = db.execute(
         f"""SELECT m.id, m.product_id, date(m.created_at) AS d, -m.qty AS q, m.operator FROM movements m
-            WHERE {_NOT_REVERSED} AND date(m.created_at) >= ? ORDER BY m.id""", (s_iso,)).fetchall()
+            WHERE {_NOT_REVERSED} AND m.created_at >= ? ORDER BY m.id""", (s_iso,)).fetchall()
     by_product = {}
     for e in events:
         by_product.setdefault(e["product_id"], []).append(e)
@@ -159,7 +159,7 @@ def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
     adj = db.execute(
         """SELECT m.id, date(m.created_at) AS d, m.qty, m.operator, p.id AS pid, p.sku, p.name, p.unit
            FROM movements m JOIN products p ON p.id=m.product_id
-           WHERE m.kind='ADJUST' AND m.qty < 0 AND m.reversal_of IS NULL AND date(m.created_at) >= ?
+           WHERE m.kind='ADJUST' AND m.qty < 0 AND m.reversal_of IS NULL AND m.created_at >= ?
              AND NOT EXISTS (SELECT 1 FROM movements r WHERE r.reversal_of = m.id)""", (s_iso,)).fetchall()
     for a in adj:
         on_hand = sku[a["pid"]]["total"] if a["pid"] in sku else 0
@@ -268,10 +268,10 @@ def value_and_turnover(db, products, window=90, months=12, today=None):
     ends = _month_ends(today, months)
     first_end = ends[0]
     before = {r["product_id"]: r["q"] for r in db.execute(
-        "SELECT product_id, SUM(qty) AS q FROM movements WHERE date(created_at) <= ? GROUP BY product_id", (first_end.isoformat(),))}
+        "SELECT product_id, SUM(qty) AS q FROM movements WHERE created_at < date(?, '+1 day') GROUP BY product_id", (first_end.isoformat(),))}
     deltas = db.execute(
         """SELECT product_id, date(created_at) AS d, SUM(qty) AS q FROM movements
-           WHERE date(created_at) > ? AND date(created_at) <= ? GROUP BY product_id, d ORDER BY d""",
+           WHERE created_at >= date(?, '+1 day') AND created_at < date(?, '+1 day') GROUP BY product_id, d ORDER BY d""",
         (first_end.isoformat(), today.isoformat())).fetchall()
     history = {}
     for r in db.execute("SELECT product_id, date(created_at) AS d, cost FROM cost_history ORDER BY created_at, id"):
@@ -306,14 +306,14 @@ def value_and_turnover(db, products, window=90, months=12, today=None):
 
     # ---- daily balances in the window -> average value per product
     start_bal = {r["product_id"]: r["q"] for r in db.execute(
-        "SELECT product_id, SUM(qty) AS q FROM movements WHERE date(created_at) < ? GROUP BY product_id", (start.isoformat(),))}
+        "SELECT product_id, SUM(qty) AS q FROM movements WHERE created_at < ? GROUP BY product_id", (start.isoformat(),))}
     day_moves = {}
     for r in db.execute("""SELECT product_id, date(created_at) AS d, SUM(qty) AS q FROM movements
-                           WHERE date(created_at) >= ? GROUP BY product_id, d""", (start.isoformat(),)):
+                           WHERE created_at >= ? GROUP BY product_id, d""", (start.isoformat(),)):
         day_moves.setdefault(r["product_id"], {})[r["d"]] = r["q"]
     issued = {r["product_id"]: r["q"] for r in db.execute(
         f"""SELECT m.product_id, -SUM(m.qty) AS q FROM movements m
-            WHERE {_NOT_REVERSED} AND date(m.created_at) >= ? GROUP BY m.product_id""", (start.isoformat(),))}
+            WHERE {_NOT_REVERSED} AND m.created_at >= ? GROUP BY m.product_id""", (start.isoformat(),))}
     dates = [(start + timedelta(days=i)).isoformat() for i in range(window)]
 
     rows = []

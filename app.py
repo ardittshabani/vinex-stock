@@ -10,13 +10,15 @@ import io
 import json
 import math
 import os
+import queue
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta
 
-from flask import Flask, Response, g, got_request_exception, jsonify, request, send_from_directory
+from flask import Flask, Response, g, got_request_exception, jsonify, request, send_from_directory, stream_with_context
 
 import analytics
 import auth
@@ -94,6 +96,31 @@ CREATE TABLE IF NOT EXISTS settings(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- Stock on hand per product, location and lot, kept up to date by the triggers below in the same transaction as
+-- every movement. The ledger (movements) stays the truth: this is a running total that can always be rebuilt
+-- from it (rebuild_balances), and the nightly check compares the two.
+CREATE TABLE IF NOT EXISTS stock_balances(
+    product_id INTEGER NOT NULL,
+    location_id INTEGER NOT NULL,
+    lot TEXT NOT NULL DEFAULT '',
+    qty REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(product_id, location_id, lot)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_balances_location ON stock_balances(location_id);
+CREATE TRIGGER IF NOT EXISTS trg_balance_insert AFTER INSERT ON movements BEGIN
+    INSERT INTO stock_balances(product_id, location_id, lot, qty) VALUES (NEW.product_id, NEW.location_id, NEW.lot, NEW.qty)
+    ON CONFLICT(product_id, location_id, lot) DO UPDATE SET qty = qty + excluded.qty;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_balance_delete AFTER DELETE ON movements BEGIN
+    UPDATE stock_balances SET qty = qty - OLD.qty
+     WHERE product_id = OLD.product_id AND location_id = OLD.location_id AND lot = OLD.lot;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_balance_update AFTER UPDATE OF product_id, location_id, lot, qty ON movements BEGIN
+    UPDATE stock_balances SET qty = qty - OLD.qty
+     WHERE product_id = OLD.product_id AND location_id = OLD.location_id AND lot = OLD.lot;
+    INSERT INTO stock_balances(product_id, location_id, lot, qty) VALUES (NEW.product_id, NEW.location_id, NEW.lot, NEW.qty)
+    ON CONFLICT(product_id, location_id, lot) DO UPDATE SET qty = qty + excluded.qty;
+END;
 CREATE TABLE IF NOT EXISTS requests(          -- saves that were already done, so a repeated tap is not booked twice
     key TEXT PRIMARY KEY,
     status INTEGER NOT NULL,
@@ -267,24 +294,105 @@ def data_version(db):
     return db.execute("SELECT value FROM settings WHERE key='data_version'").fetchone()
 
 
-def cached(fn):
-    @functools.wraps(fn)
-    def wrapper(*a, **kw):
-        db = get_db()
-        v = data_version(db)
-        key = (fn.__name__, request.full_path, v["value"] if v else "0", date.today().isoformat())
-        with _cache_lock:
-            hit = _cache.get(key)
-        if hit is not None:
-            return Response(hit, mimetype="application/json")
+STALE_SECONDS = float(os.environ.get("VINEX_STALE_SECONDS", "120"))
+REFRESH_IN_BACKGROUND = os.environ.get("VINEX_CACHE_REFRESH", "1") != "0"
+_recent = {}             # analytics keys viewed lately -> how to recompute them after a save
+_recent_seen = {}        # ... and when they were last viewed
+_queued = set()
+_refresh_q = queue.Queue()
+_worker = []
+
+
+def current_version(db):
+    v = data_version(db)
+    return v["value"] if v else "0"
+
+
+def _store(key, version, data):
+    with _cache_lock:
+        if len(_cache) > 128:
+            for k in sorted(_cache, key=lambda k: _cache[k]["at"])[:32]:     # drop the oldest quarter
+                del _cache[k]
+        _cache[key] = {"v": version, "at": time.time(), "data": data}
+
+
+def _compute(key):
+    """Recompute one cached analytics result outside a request (background refresh)."""
+    with _cache_lock:
+        job = _recent.get(key)
+        _queued.discard(key)
+    if not job:
+        return
+    fn, a, kw, path = job
+    with app.test_request_context(path):
+        v = current_version(get_db())
+        hit = _cache.get(key)
+        if hit and hit["v"] == v:
+            return                                     # already fresh
         resp = fn(*a, **kw)
         if resp.status_code == 200:
+            _store(key, v, resp.get_data())
+
+
+def _refresh_worker():
+    while True:
+        key = _refresh_q.get()
+        time.sleep(0.3)                                # let a burst of saves settle before recomputing
+        try:
+            _compute(key)
+        except Exception as e:                         # a failed refresh only means the next viewer computes it
+            print(f"[cache] refresh of {key[1]} failed: {e}", flush=True)
+
+
+def _enqueue(key):
+    if not REFRESH_IN_BACKGROUND:
+        return
+    with _cache_lock:
+        if key in _queued:
+            return
+        _queued.add(key)
+        if not _worker:
+            _worker.append(threading.Thread(target=_refresh_worker, name="vinex-cache", daemon=True))
+            _worker[0].start()
+    _refresh_q.put(key)
+
+
+def refresh_recent():
+    """After a save: recompute the analytics people looked at in the last 30 minutes, so they are ready."""
+    cutoff = time.time() - 1800
+    with _cache_lock:
+        keys = [k for k, seen in _recent_seen.items() if seen >= cutoff]
+    for k in keys:
+        _enqueue(k)
+
+
+def cached(fn=None, *, stale_ok=False):
+    """Keep a GET result until something is saved. With stale_ok (analytics only, never stock quantities): after a
+    save the last result is still served for up to STALE_SECONDS, marked X-Vinex-Stale, while it is recomputed in
+    the background; results viewed lately are also recomputed right after each save."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            key = (fn.__name__, request.full_path, date.today().isoformat())
+            v = current_version(get_db())
             with _cache_lock:
-                if len(_cache) > 64:
-                    _cache.clear()
-                _cache[key] = resp.get_data()
-        return resp
-    return wrapper
+                hit = _cache.get(key)
+                if stale_ok:
+                    _recent[key] = (fn, a, kw, request.full_path)
+                    _recent_seen[key] = time.time()
+            if hit and hit["v"] == v:
+                return Response(hit["data"], mimetype="application/json")
+            if stale_ok and hit and REFRESH_IN_BACKGROUND and time.time() - hit["at"] < STALE_SECONDS:
+                _enqueue(key)
+                resp = Response(hit["data"], mimetype="application/json")
+                resp.headers["X-Vinex-Stale"] = "1"
+                return resp
+            resp = fn(*a, **kw)
+            if resp.status_code == 200:
+                _store(key, v, resp.get_data())
+            return resp
+        return wrapper
+    return deco(fn) if fn else deco
 
 
 @app.after_request
@@ -297,6 +405,29 @@ def bump_data_version(resp):
                           ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1""")
         finally:
             db.close()
+        refresh_recent()
+    return resp
+
+
+# ---------------------------------------------------------------- request timing: Server-Timing header, slow-request log
+SLOW_MS = 500
+_slow = []                 # times of slow requests, for the daily alert
+
+
+@app.before_request
+def start_timer():
+    g.t0 = time.perf_counter()
+
+
+@app.after_request
+def server_timing(resp):
+    if "t0" in g:
+        ms = (time.perf_counter() - g.t0) * 1000
+        resp.headers["Server-Timing"] = f"app;dur={ms:.1f}"
+        if ms > SLOW_MS and request.path.startswith("/api/") and not getattr(resp, "vinex_stream", False):
+            print(f"[slow] {ms:.0f} ms {request.method} {request.full_path}", flush=True)
+            _slow.append(time.time())
+            del _slow[:-1000]
     return resp
 
 
@@ -308,7 +439,8 @@ def compress_and_cache(resp):
     text_types = ("application/json", "text/html", "text/csv", "text/javascript", "application/javascript", "text/css")
     if resp.direct_passthrough and resp.mimetype in text_types:
         resp.direct_passthrough = False          # static text files (page, scanner script) are compressed too
-    if (resp.status_code == 200 and not resp.direct_passthrough and "gzip" in request.headers.get("Accept-Encoding", "")
+    if (resp.status_code == 200 and not resp.direct_passthrough and not getattr(resp, "vinex_stream", False)
+            and "gzip" in request.headers.get("Accept-Encoding", "")
             and "Content-Encoding" not in resp.headers
             and resp.mimetype in text_types):
         data = resp.get_data()
@@ -386,6 +518,9 @@ def init_db():
                            (m["product_id"], m["location_id"], m["lot"] or "", float(hit[2]), float(hit[1]), m["id"], m["operator"], m["created_at"]))
         db.execute("INSERT INTO settings(key, value) VALUES ('counts_backfilled', '1')")
     db.execute("DELETE FROM requests WHERE created_at < datetime('now', '-30 days')")
+    if not db.execute("SELECT 1 FROM settings WHERE key='balances_built'").fetchone():
+        rebuild_balances(db)
+        db.execute("INSERT INTO settings(key, value) VALUES ('balances_built', '1')")
     # cost history starts with today's costs, dated when each product was created (= how stock was valued before)
     if not db.execute("SELECT 1 FROM settings WHERE key='cost_history_seeded'").fetchone():
         db.execute("""INSERT INTO cost_history(product_id, cost, source, created_at)
@@ -533,7 +668,7 @@ def receipt_cost(db, pid, qty, cost, source):
     p = db.execute("SELECT unit_cost FROM products WHERE id=?", (pid,)).fetchone()
     if cost is None:
         return p["unit_cost"]
-    on_hand = max(db.execute("SELECT COALESCE(SUM(qty),0) FROM movements WHERE product_id=?", (pid,)).fetchone()[0], 0)
+    on_hand = max(product_on_hand(db, pid), 0)
     old = p["unit_cost"]
     new = cost if old is None or on_hand <= 0 else (on_hand * old + qty * cost) / (on_hand + qty)
     new = round(new, 6)
@@ -555,12 +690,47 @@ def customer_id(db, name):
 
 # ---------------------------------------------------------------- stock logic
 def balance(db, product_id, location_id, lot=""):
-    q = "SELECT COALESCE(SUM(qty),0) FROM movements WHERE product_id=? AND location_id=?"
+    """On hand at a location (all lots), or in one lot there - read from the running totals."""
+    q = "SELECT COALESCE(SUM(qty),0) FROM stock_balances WHERE product_id=? AND location_id=?"
     args = [product_id, location_id]
     if lot:
         q += " AND lot=?"
         args.append(lot)
     return round(db.execute(q, args).fetchone()[0], 3)
+
+
+def product_on_hand(db, pid):
+    return db.execute("SELECT COALESCE(SUM(qty),0) FROM stock_balances WHERE product_id=?", (pid,)).fetchone()[0]
+
+
+def ledger_totals(db):
+    return {(r[0], r[1], r[2]): r[3] for r in db.execute(
+        "SELECT product_id, location_id, lot, SUM(qty) FROM movements GROUP BY product_id, location_id, lot")}
+
+
+def check_balances(db):
+    """Compare the running totals with the ledger. Returns the differences (empty when all agree)."""
+    ledger = ledger_totals(db)
+    stored = {(r[0], r[1], r[2]): r[3] for r in db.execute("SELECT product_id, location_id, lot, qty FROM stock_balances")}
+    out = []
+    for k in set(ledger) | set(stored):
+        a, b = ledger.get(k, 0), stored.get(k, 0)
+        if abs(a - b) > 0.0005:
+            out.append({"product_id": k[0], "location_id": k[1], "lot": k[2], "ledger": round(a, 3), "stored": round(b, 3)})
+    return out
+
+
+def rebuild_balances(db):
+    """Recalculate every running total from the ledger (one transaction)."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("DELETE FROM stock_balances")
+        db.execute("""INSERT INTO stock_balances(product_id, location_id, lot, qty)
+                      SELECT product_id, location_id, lot, SUM(qty) FROM movements GROUP BY product_id, location_id, lot""")
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
 
 
 def loss_value(db, pid, delta):
@@ -615,9 +785,9 @@ def require_location(db, location_id, label="Lokacioni"):
 def stock_summary(db):
     products = db.execute("SELECT * FROM products WHERE active=1 ORDER BY sku").fetchall()
     rows = db.execute(
-        """SELECT m.product_id, m.location_id, l.name AS location, ROUND(SUM(m.qty),3) AS qty
-           FROM movements m JOIN locations l ON l.id=m.location_id
-           GROUP BY m.product_id, m.location_id HAVING ABS(SUM(m.qty)) > 0.0005
+        """SELECT b.product_id, b.location_id, l.name AS location, ROUND(SUM(b.qty),3) AS qty
+           FROM stock_balances b JOIN locations l ON l.id=b.location_id
+           GROUP BY b.product_id, b.location_id HAVING ABS(SUM(b.qty)) > 0.0005
            ORDER BY l.name"""
     ).fetchall()
     by_product = {}
@@ -651,7 +821,7 @@ def activity_series(db, days=14):
     start = date.today() - timedelta(days=days - 1)
     rows = db.execute(
         """SELECT date(created_at) AS d, kind, COUNT(*) AS n FROM movements
-           WHERE kind IN ('IN','OUT') AND date(created_at) >= ? GROUP BY d, kind""",
+           WHERE kind IN ('IN','OUT') AND created_at >= ? GROUP BY d, kind""",
         (start.isoformat(),),
     ).fetchall()
     counts = {(r["d"], r["kind"]): r["n"] for r in rows}
@@ -822,7 +992,7 @@ def update_product(pid):
     try:
         before = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
         if before and before["active"] and not f["active"] and payload.get("confirm_with_stock") is not True:
-            on_hand = round(db.execute("SELECT COALESCE(SUM(qty),0) FROM movements WHERE product_id=?", (pid,)).fetchone()[0], 3)
+            on_hand = round(product_on_hand(db, pid), 3)
             if abs(on_hand) > 0.0005:   # an inactive product drops out of the stock list and the stock value
                 err = ApiError(f"'{before['sku']}' ka ende {on_hand:g} në stok. Joaktiv do të thotë që ky stok nuk shfaqet më "
                                "në listë dhe në vlerën e stokut.", 409)
@@ -881,6 +1051,7 @@ def delete_product(pid):
         db.execute("DELETE FROM counts WHERE product_id=?", (pid,))
         db.execute("DELETE FROM pending_counts WHERE product_id=?", (pid,))
         db.execute("DELETE FROM movements WHERE product_id=?", (pid,))
+        db.execute("DELETE FROM stock_balances WHERE product_id=?", (pid,))
         db.execute("DELETE FROM cost_history WHERE product_id=?", (pid,))
         db.execute("UPDATE norm_versions SET material_id=NULL WHERE material_id=?", (pid,))
         for t in ("norm_versions", "price_proposals", "price_history"):
@@ -963,7 +1134,7 @@ def update_location(lid):
     name = text(payload, "name", required=True)
     active = 1 if payload.get("active", True) else 0
     if not active:
-        on_hand = db.execute("SELECT COALESCE(SUM(qty),0) FROM movements WHERE location_id=?", (lid,)).fetchone()[0]
+        on_hand = db.execute("SELECT COALESCE(SUM(qty),0) FROM stock_balances WHERE location_id=?", (lid,)).fetchone()[0]
         if abs(on_hand) > 0.0005:
             raise ApiError("Lokacioni ka ende stok - transferojeni para se ta çaktivizoni")
     before = db.execute("SELECT * FROM locations WHERE id=?", (lid,)).fetchone()
@@ -980,9 +1151,13 @@ def update_location(lid):
 
 
 # ---------------------------------------------------------------- stock views
+STOCK_FIELDS = ("id", "sku", "name", "spec", "category", "barcode", "unit", "kg_per_1000", "min_stock", "unit_cost",
+                "total", "locations", "status", "on_order")
+
+
 @app.get("/api/stock")
 def get_stock():
-    return jsonify(stock_summary(get_db()))
+    return jsonify([{k: s[k] for k in STOCK_FIELDS} for s in stock_summary(get_db())])
 
 
 @app.get("/api/stock/detail")
@@ -1016,7 +1191,7 @@ def availability():
 def dashboard():
     db = get_db()
     stock = stock_summary(db)
-    today = db.execute("SELECT COUNT(*) FROM movements WHERE date(created_at)=date('now','localtime')").fetchone()[0]
+    today = db.execute("SELECT COUNT(*) FROM movements WHERE created_at >= date('now','localtime')").fetchone()[0]
     value = sum(s["total"] * s["unit_cost"] for s in stock if s["unit_cost"] is not None and s["total"] > 0)
     low = [s for s in stock if s["status"] in ("low", "out") and s["min_stock"] > 0]
     low.sort(key=lambda s: (s["total"] / s["min_stock"]) if s["min_stock"] else 0)
@@ -1038,12 +1213,12 @@ MOVEMENT_SELECT = """SELECT m.id, m.created_at, m.kind, m.qty, m.lot, m.referenc
        m.transfer_id, m.prodata_synced, m.product_id, m.reversal_of,
        EXISTS(SELECT 1 FROM movements r WHERE r.reversal_of = m.id) AS reversed,
        m.unit_cost, m.customer_id, c.name AS customer, m.po_line_id,
-       p.sku, p.name AS product, p.unit, l.name AS location
+       p.sku, p.name AS product, p.unit, p.prodata_code, l.name AS location
        FROM movements m JOIN products p ON p.id=m.product_id JOIN locations l ON l.id=m.location_id
        LEFT JOIN customers c ON c.id=m.customer_id"""
 
 
-def query_movements(db, limit):
+def query_movements(db, limit, lazy=False):
     q, kind, pid = request.args.get("q", "").strip(), request.args.get("kind", "").strip(), request.args.get("product_id", type=int)
     where, args = [], []
     if q:
@@ -1060,7 +1235,8 @@ def query_movements(db, limit):
         where.append("m.customer_id=?")
         args.append(cid)
     sql = MOVEMENT_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY m.id DESC LIMIT ?"
-    return db.execute(sql, args + [limit]).fetchall()
+    cur = db.execute(sql, args + [limit])
+    return cur if lazy else cur.fetchall()
 
 
 @app.get("/api/movements")
@@ -1204,15 +1380,30 @@ def csv_safe(v):
 
 
 def csv_response(filename, header, rows):
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(header)
-    w.writerows([csv_safe(v) for v in r] for r in rows)
-    return Response(
-        "﻿" + buf.getvalue(),  # BOM so Excel opens it with correct encoding
-        mimetype="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
-    )
+    """Streams the CSV in chunks, so a 100,000-line export never sits in memory as one string.
+    `rows` is a list, or a function of a database connection returning rows lazily: the request's own connection is
+    closed before a streamed body is sent, so a lazy export reads through a connection of its own."""
+    def generate():
+        own = connect() if callable(rows) else None
+        try:
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            buf.write("\ufeff")             # BOM so Excel opens it with correct encoding
+            w.writerow(header)
+            for i, r in enumerate(rows(own) if own else rows, start=1):
+                w.writerow([csv_safe(v) for v in r])
+                if i % 1000 == 0:
+                    yield buf.getvalue()
+                    buf.seek(0)
+                    buf.truncate()
+            yield buf.getvalue()
+        finally:
+            if own:
+                own.close()
+    resp = Response(stream_with_context(generate()), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename={filename}"})
+    resp.vinex_stream = True             # sent as it is generated: not compressed in one go, not timed
+    return resp
 
 
 UNIT_SQ = {"pcs": "copë"}
@@ -1239,9 +1430,9 @@ def export_stock():
 
 @app.get("/api/export/movements.csv")
 def export_movements():
-    rows = [[r["created_at"], KIND_SQ.get(r["kind"], r["kind"]), r["sku"], r["product"], r["location"], r["qty"], UNIT_SQ.get(r["unit"], r["unit"]),
-             r["lot"], r["reference"], r["customer"] or "", r["unit_cost"] if r["unit_cost"] is not None else "", r["note"], r["operator"]]
-            for r in query_movements(get_db(), 100000)]
+    rows = lambda db: ([r["created_at"], KIND_SQ.get(r["kind"], r["kind"]), r["sku"], r["product"], r["location"], r["qty"], UNIT_SQ.get(r["unit"], r["unit"]),
+                        r["lot"], r["reference"], r["customer"] or "", r["unit_cost"] if r["unit_cost"] is not None else "", r["note"], r["operator"]]
+                       for r in query_movements(db, 100000, lazy=True))
     return csv_response("movements.csv", ["Data", "Lloji", "Shifra", "Artikulli", "Lokacioni", "Sasia", "Njësia", "Loti", "Referenca",
                                           "Klienti", "Kostoja për njësi", "Shënimi", "Përdoruesi"], rows)
 
@@ -1257,7 +1448,7 @@ def insights_params():
 
 
 @app.get("/api/insights")
-@cached
+@cached(stale_ok=True)
 def get_insights():
     db = get_db()
     lead, window = insights_params()
@@ -1265,7 +1456,7 @@ def get_insights():
 
 
 @app.get("/api/insights/value")
-@cached
+@cached(stale_ok=True)
 def get_value_insights():
     db = get_db()
     _, window = insights_params()
@@ -1305,14 +1496,14 @@ def analytics_filter():
 
 
 @app.get("/api/analytics/overview")
-@cached
+@cached(stale_ok=True)
 def analytics_overview():
     db = get_db()
     return jsonify(analytics.overview(db, analytics_filter(), stock_summary(db)))
 
 
 @app.get("/api/analytics/product/<int:pid>")
-@cached
+@cached(stale_ok=True)
 def analytics_product(pid):
     db = get_db()
     row = next((s for s in stock_summary(db) if s["id"] == pid), None)
@@ -1325,13 +1516,13 @@ def analytics_product(pid):
 
 
 @app.get("/api/analytics/activity")
-@cached
+@cached(stale_ok=True)
 def analytics_activity():
     return jsonify(analytics.activity(get_db(), analytics_filter()))
 
 
 @app.get("/api/analytics/stocktake")
-@cached
+@cached(stale_ok=True)
 def analytics_stocktake():
     return jsonify(analytics.stocktake(get_db(), analytics_filter()))
 
@@ -1385,7 +1576,7 @@ def catalog_rows(db):
         args.append(cat)
     rows = db.execute(
         """SELECT p.*, m.sku AS material_sku, s.name AS supplier,
-                  COALESCE((SELECT SUM(qty) FROM movements WHERE product_id=p.id), 0) AS on_hand
+                  COALESCE((SELECT SUM(qty) FROM stock_balances WHERE product_id=p.id), 0) AS on_hand
            FROM products p LEFT JOIN products m ON m.id=p.material_id LEFT JOIN suppliers s ON s.id=p.supplier_id"""
         + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY p.category, p.sku", args).fetchall()
     if q:
@@ -1900,12 +2091,15 @@ def norm_from_row(r):
             "overhead_pct": r["overhead_pct"], "kg_per_1000": r["kg_per_1000"], "operations": json.loads(r["operations"] or "[]")}
 
 
-def norm_cost(db, product, norm, ops=None):
+def norm_cost(db, product, norm, ops=None, products=None):
     """Cost per unit of `product` under `norm`, valued with today's material cost and operation rates."""
     p = dict(product)
     if norm.get("kg_per_1000"):
         p["kg_per_1000"] = norm["kg_per_1000"]               # a proposed weight counts in its own calculation
-    mat = db.execute("SELECT * FROM products WHERE id=?", (norm["material_id"],)).fetchone() if norm.get("material_id") else None
+    if products is not None:
+        mat = products.get(norm.get("material_id"))
+    else:
+        mat = db.execute("SELECT * FROM products WHERE id=?", (norm["material_id"],)).fetchone() if norm.get("material_id") else None
     return costing.compute(norm, p, dict(mat) if mat else None, ops if ops is not None else operations_by_id(db))
 
 
@@ -2171,9 +2365,10 @@ def costing_overview():
     pend_n = {r["product_id"]: r["id"] for r in db.execute("SELECT product_id, id FROM norm_versions WHERE status='proposed'")}
     pend_p = {r["product_id"]: r for r in db.execute("SELECT * FROM price_proposals WHERE status='proposed'")}
     rows = []
+    all_products = {r["id"]: r for r in db.execute("SELECT * FROM products")}
     for p in db.execute("SELECT * FROM products WHERE active=1 ORDER BY sku"):
         n = approved.get(p["id"])
-        today = norm_cost(db, p, norm_from_row(n), ops)["total"] if n else None
+        today = norm_cost(db, p, norm_from_row(n), ops, all_products)["total"] if n else None
         std, actual = p["standard_cost"], p["unit_cost"]
         var = round((actual - std) / std * 100, 1) if std and actual is not None else None
         drift = round((today - std) / std * 100, 1) if std and today is not None else None
@@ -2262,7 +2457,7 @@ def update_customer(cid):
 
 
 @app.get("/api/analytics/customers")
-@cached
+@cached(stale_ok=True)
 def analytics_customers():
     return jsonify(analytics.customers(get_db(), analytics_filter()))
 
@@ -2314,6 +2509,7 @@ COUNT_EVERY = {"A": 30, "B": 90, "C": 180, None: 365}   # cycle counting: valuab
 
 
 @app.get("/api/stocktake/plan")
+@cached(stale_ok=True)
 def stocktake_plan():
     """Which products are due for counting: A items every 30 days, B every 90, C every 180, the rest once a year."""
     db = get_db()
@@ -2380,7 +2576,7 @@ def trace_lot():
     files = [dict(r) for r in db.execute(
         """SELECT f.id, f.lot, f.filename, f.mime, f.size, f.note, f.uploaded_by, f.created_at, p.sku FROM lot_files f
            LEFT JOIN products p ON p.id=f.product_id WHERE f.lot = ? COLLATE NOCASE ORDER BY f.id""", (lot,))]
-    return jsonify(lot=lot, products=out, movements=moves, files=files)
+    return jsonify(lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files)
 
 
 @app.post("/api/lots/files")
@@ -2526,6 +2722,14 @@ def daily_alerts(db):
                      _lines(losses, lambda r: f"  {r['sku']}: {r['qty']:g} {r['unit']}, {r['value']:.2f} €, nga {r['operator']}"))
     if pending:
         parts.append(f"{pending} numërime presin miratimin e administratorit.")
+    check = json.loads(get_setting(db, "balances_check") or "null")
+    if check and not check["ok"] and get_setting(db, "notify:balances_reported") != check["at"]:
+        set_setting(db, "notify:balances_reported", check["at"])
+        parts.append(f"Kontrolli i natës gjeti {check['differences']} diferenca mes totaleve të stokut dhe historikut; "
+                     "totalet u rillogaritën nga historiku. Njoftoni zhvilluesin.")
+    slow = sum(1 for t in _slow if t > time.time() - 86400)
+    if slow >= 20:
+        parts.append(f"{slow} kërkesa të ngadalta (mbi {SLOW_MS} ms) në 24 orët e fundit.")
     waiting = db.execute("""SELECT (SELECT COUNT(*) FROM norm_versions WHERE status='proposed'),
                                    (SELECT COUNT(*) FROM price_proposals WHERE status='proposed')""").fetchone()
     if waiting[0] or waiting[1]:
@@ -2548,13 +2752,13 @@ def weekly_report(db):
     low = [s_ for s_ in stock if s_["min_stock"] > 0 and s_["status"] != "ok"]
     week_ago = (date.today() - timedelta(days=7)).isoformat()
     anomalies = [a for a in data["anomalies"] if a["date"] >= week_ago]
-    flows = db.execute("""SELECT kind, COUNT(*) AS n FROM movements WHERE date(created_at) >= ? AND reversal_of IS NULL GROUP BY kind""",
+    flows = db.execute("""SELECT kind, COUNT(*) AS n FROM movements WHERE created_at >= ? AND reversal_of IS NULL GROUP BY kind""",
                        (week_ago,)).fetchall()
     flow = {r["kind"]: r["n"] for r in flows}
     value = sum(s_["total"] * s_["unit_cost"] for s_ in stock if s_["unit_cost"] and s_["total"] > 0)
     open_po = db.execute("""SELECT COUNT(*) AS n, SUM(CASE WHEN expected_date < ? THEN 1 ELSE 0 END) AS late FROM purchase_orders
                             WHERE status IN ('ordered','partial')""", (date.today().isoformat(),)).fetchone()
-    counts = db.execute("SELECT COUNT(*) AS n, SUM(ABS(counted - system_qty) < 0.0005) AS exact FROM counts WHERE date(created_at) >= ?", (week_ago,)).fetchone()
+    counts = db.execute("SELECT COUNT(*) AS n, SUM(ABS(counted - system_qty) < 0.0005) AS exact FROM counts WHERE created_at >= ?", (week_ago,)).fetchone()
     eur = lambda v: f"{v:,.2f} €".replace(",", "X").replace(".", ",").replace("X", ".")
     head = [("Vlera e stokut", eur(value)), ("Pranime / dalje në 7 ditë", f"{flow.get('IN', 0)} / {flow.get('OUT', 0)}"),
             ("Porosi blerjeje të hapura", f"{open_po['n']}" + (f", {open_po['late']} me vonesë" if open_po["late"] else "")),
@@ -2617,21 +2821,74 @@ if os.environ.get("SENTRY_DSN"):
         print("[sentry] SENTRY_DSN is set but sentry-sdk is not installed", flush=True)
 
 
+# ---------------------------------------------------------------- running stock totals: check and rebuild
+def run_balance_check(db, repair=True):
+    """Compare running totals with the ledger; on any difference rebuild them (the ledger is the truth)."""
+    diffs = check_balances(db)
+    if diffs and repair:
+        rebuild_balances(db)
+    result = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ok": not diffs, "differences": len(diffs),
+              "examples": diffs[:5], "rebuilt": bool(diffs and repair)}
+    set_setting(db, "balances_check", json.dumps(result))
+    if diffs:
+        print(f"[balances] {len(diffs)} differences from the ledger - rebuilt: {diffs[:3]}", flush=True)
+    return result
+
+
+@app.get("/api/admin/balances")
+def balances_status():
+    db = get_db()
+    return jsonify(last=json.loads(get_setting(db, "balances_check") or "null"),
+                   rows=db.execute("SELECT COUNT(*) FROM stock_balances").fetchone()[0],
+                   slow_requests_24h=sum(1 for t in _slow if t > time.time() - 86400))
+
+
+@app.post("/api/admin/balances/<any(check, rebuild):action>")
+def balances_action(action):
+    db = get_db()
+    if action == "rebuild":
+        rebuild_balances(db)
+        audit(db, "balances", None, "rebuild", "")
+        return jsonify(run_balance_check(db, repair=False))
+    return jsonify(run_balance_check(db))
+
+
+def start_maintenance():
+    """Once a night (after 02:00): check the running totals against the ledger."""
+    if os.environ.get("VINEX_MAINTENANCE", "1") == "0":
+        return None
+
+    def loop():
+        time.sleep(120)
+        while True:
+            db = None
+            try:
+                db = connect()
+                last = json.loads(get_setting(db, "balances_check") or "null")
+                if datetime.now().hour >= 2 and (not last or last["at"][:10] != date.today().isoformat()):
+                    run_balance_check(db)
+            except Exception as e:
+                print(f"[maintenance] failed: {e}", flush=True)
+            finally:
+                if db is not None:
+                    db.close()
+            time.sleep(600)
+
+    t = threading.Thread(target=loop, name="vinex-maintenance", daemon=True)
+    t.start()
+    return t
+
+
 # ---------------------------------------------------------------- Prodata bridge until the API is known
 @app.get("/api/prodata/pending.csv")
 def prodata_pending_csv():
     """Movements not yet entered in Prodata, oldest first, for entering or importing by hand."""
-    rows = get_db().execute(MOVEMENT_SELECT + " WHERE m.prodata_synced=0 ORDER BY m.id").fetchall()
+    rows = lambda db: db.execute(MOVEMENT_SELECT + " WHERE m.prodata_synced=0 ORDER BY m.id")
     return csv_response("prodata-pending.csv", ["ID", "Data", "Lloji", "Shifra", "Kodi Prodata", "Artikulli", "Lokacioni", "Sasia", "Njësia",
                                                 "Kostoja për njësi", "Loti", "Referenca", "Klienti", "Përdoruesi"],
-                        [[r["id"], r["created_at"], KIND_SQ.get(r["kind"], r["kind"]), r["sku"], prodata_code(r["product_id"]), r["product"],
+                        lambda db: ([r["id"], r["created_at"], KIND_SQ.get(r["kind"], r["kind"]), r["sku"], r["prodata_code"] or "", r["product"],
                           r["location"], r["qty"], UNIT_SQ.get(r["unit"], r["unit"]), r["unit_cost"] if r["unit_cost"] is not None else "",
-                          r["lot"], r["reference"], r["customer"] or "", r["operator"]] for r in rows])
-
-
-def prodata_code(pid):
-    row = get_db().execute("SELECT prodata_code FROM products WHERE id=?", (pid,)).fetchone()
-    return (row["prodata_code"] or "") if row else ""
+                          r["lot"], r["reference"], r["customer"] or "", r["operator"]] for r in rows(db)))
 
 
 @app.post("/api/prodata/mark-synced")
@@ -2726,6 +2983,7 @@ auth.init(app, get_db, connect, ApiError, audit)  # login, roles, user managemen
 run_seed()
 backup.start_scheduler(DB_PATH)       # daily copy of the database (VINEX_BACKUP_HOURS=0 turns it off)
 notify.start_scheduler(connect, get_setting, set_setting, daily_alerts, weekly_report)   # email / Telegram, when configured
+start_maintenance()                    # nightly check of the running stock totals against the ledger
 
 if __name__ == "__main__":
     # Local use. 127.0.0.1 = this PC only; set VINEX_HOST=0.0.0.0 to let other PCs/phones on the LAN open it.

@@ -1230,6 +1230,10 @@ def query_movements(db, limit, lazy=False):
     if pid:
         where.append("m.product_id=?")
         args.append(pid)
+    before = request.args.get("before_id", type=int)        # paging: the next older page
+    if before:
+        where.append("m.id < ?")
+        args.append(before)
     cid = request.args.get("customer_id", type=int)
     if cid:
         where.append("m.customer_id=?")

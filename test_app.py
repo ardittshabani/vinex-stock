@@ -1487,3 +1487,24 @@ class PerformanceTests(unittest.TestCase):
         body = r.get_data(as_text=True)
         self.assertTrue(body.startswith("﻿Data,"))
         self.assertIn("Ë-1", body)
+
+
+class MovementPagingTests(unittest.TestCase):
+    def test_before_id_returns_the_next_older_page(self):
+        db = stock.connect()
+        for x in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+            db.execute(f"DELETE FROM {x}")
+        db.execute("INSERT INTO locations(name) VALUES ('Main')")
+        db.close()
+        c = client_as("admin", ADMIN_PW)
+        pid = c.post("/api/products", json={"sku": "PG-1", "name": "x"}).get_json()["id"]
+        loc = c.get("/api/locations").get_json()[0]["id"]
+        for i in range(7):
+            c.post("/api/movements", json={"kind": "IN", "product_id": pid, "location_id": loc, "qty": i + 1})
+        first = c.get("/api/movements?limit=3").get_json()
+        second = c.get(f"/api/movements?limit=3&before_id={first[-1]['id']}").get_json()
+        third = c.get(f"/api/movements?limit=3&before_id={second[-1]['id']}").get_json()
+        ids = [m["id"] for m in first + second + third]
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertEqual(len(set(ids)), 7)

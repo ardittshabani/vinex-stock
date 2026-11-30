@@ -122,6 +122,27 @@ async function waitForServer() {
     check(!staffTabs.includes('users') && !staffTabs.includes('settings'), 'staff do not see admin pages');
     check(await staff.evaluate(async () => (await fetch('/api/admin/backups')).status) === 403, 'staff get 403 on admin endpoints');
 
+    // tables: sort by a column, filter, header stays visible, keyboard opens a row, dates carry the year
+    for (let i = 1; i <= 12; i++) await api('/products', 'POST', { sku: `SMK-${i}`, name: `Smoke item ${i}`, unit_cost: i / 10 });
+    await page.evaluate(() => show(true).then(() => go('products')));
+    await page.waitForSelector('#view .ttools');
+    await page.click('#view th.tsort:has-text("Kosto/njësi") button');
+    const costs = await page.$$eval('#view tbody tr', rs => rs.map(r => r.querySelector('td[data-label="Kosto/njësi"]').dataset.sort).filter(Boolean).map(Number));
+    check(costs.length > 1 && costs.every((c, i) => i === 0 || costs[i - 1] >= c), 'clicking a column header sorts the table (highest cost first)');
+    await page.fill('#view .ttools .tf input', 'HB-M8');
+    check((await page.textContent('#view .ttools .cnt')).startsWith('1 nga'), 'table filter narrows the rows');
+    await page.fill('#view .ttools .tf input', '');
+    await page.setViewportSize({ width: 1360, height: 420 });
+    await page.$eval('#view .tablewrap', w => { w.scrollTop = 300; });
+    const pinned = await page.$eval('#view .tablewrap', w => Math.abs(w.querySelector('thead th').getBoundingClientRect().top - w.getBoundingClientRect().top) < 3);
+    check(pinned, 'table header stays visible while scrolling');
+    await page.setViewportSize({ width: 1360, height: 900 });
+    await page.focus('#view tbody tr[data-open]');
+    await page.keyboard.press('ArrowDown'); await page.keyboard.press('Enter');
+    check(await page.isVisible('#dlg[open]'), 'arrow keys and Enter open a row');
+    await page.keyboard.press('Escape');
+    check(await page.evaluate(() => sqDate('2001-03-01 07:06:00', 'dmt') === '1 mar 2001, 07:06'), 'dates from another year show the year');
+
     // phone: no page scrolls sideways
     const phone = await (await browser.newContext({ ...devices['iPhone 13'] })).newPage();
     watch(phone, 'phone');

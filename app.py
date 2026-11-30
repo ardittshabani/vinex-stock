@@ -25,6 +25,7 @@ import auth
 import backup
 import costing
 import insights
+import migrations
 import notify
 import prodata
 import xlsx
@@ -465,26 +466,42 @@ def close_db(_exc):
         db.close()
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-    db = connect()
-    db.execute("PRAGMA journal_mode=WAL")
-    # the engineer role (norms and prices) needs the users table's role check widened: rebuild it once
+# ---------------------------------------------------------------- database migrations (see migrations.py)
+def m001_base_schema(db):
+    """Every table, index and trigger, created if missing (a new database gets the whole current schema here)."""
+    for stmt in migrations.statements(SCHEMA):
+        db.execute(stmt)
+
+
+def m002_engineer_role(db):
+    """The users table's role check gains 'engineer'. SQLite cannot change a CHECK, so the table is rebuilt -
+    with foreign keys off, which is only possible outside a transaction: this migration manages its own."""
     old = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
-    if old and "'engineer'" not in old["sql"]:
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.executescript("""BEGIN;
-            CREATE TABLE users_new(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','staff','engineer','viewer')),
-                active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
-            INSERT INTO users_new(id, username, password_hash, role, active, created_at)
-                SELECT id, username, password_hash, role, active, created_at FROM users;
-            DROP TABLE users;
-            ALTER TABLE users_new RENAME TO users;
-            COMMIT;""")
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if old and "'engineer'" not in old["sql"]:
+            for stmt in ("""CREATE TABLE users_new(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                              password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','staff','engineer','viewer')),
+                              active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""",
+                         """INSERT INTO users_new(id, username, password_hash, role, active, created_at)
+                              SELECT id, username, password_hash, role, active, created_at FROM users""",
+                         "DROP TABLE users",
+                         "ALTER TABLE users_new RENAME TO users"):
+                db.execute(stmt)
+        migrations.set_version(db, 2)
+        db.execute("COMMIT")
+    except Exception:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    finally:
         db.execute("PRAGMA foreign_keys=ON")
-    db.executescript(SCHEMA)
-    # upgrade databases created by an earlier version
+
+
+def m003_columns(db):
+    """Columns added by the versions before numbered migrations (barcodes, reversals, raw material, weights,
+    purchase orders, receipt costs, customers, suppliers, standard cost and prices)."""
     for table, column, ddl in (("products", "barcode", "ALTER TABLE products ADD COLUMN barcode TEXT"),
                                ("movements", "reversal_of", "ALTER TABLE movements ADD COLUMN reversal_of INTEGER"),
                                ("products", "material_id", "ALTER TABLE products ADD COLUMN material_id INTEGER REFERENCES products(id)"),
@@ -497,11 +514,14 @@ def init_db():
                                ("products", "standard_cost", "ALTER TABLE products ADD COLUMN standard_cost REAL"),
                                ("products", "sell_price", "ALTER TABLE products ADD COLUMN sell_price REAL"),
                                ("products", "norm_id", "ALTER TABLE products ADD COLUMN norm_id INTEGER")):
-        if column not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
+        if not migrations.has_column(db, table, column):
             db.execute(ddl)
-    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_products_barcode ON products(barcode) WHERE barcode IS NOT NULL")
-    # indexes for the queries that grow with the number of movements
-    for ddl in ("CREATE INDEX IF NOT EXISTS ix_mov_reversal ON movements(reversal_of) WHERE reversal_of IS NOT NULL",
+
+
+def m004_indexes(db):
+    """Unique barcodes, and indexes for the queries that grow with the number of movements."""
+    for ddl in ("CREATE UNIQUE INDEX IF NOT EXISTS ux_products_barcode ON products(barcode) WHERE barcode IS NOT NULL",
+                "CREATE INDEX IF NOT EXISTS ix_mov_reversal ON movements(reversal_of) WHERE reversal_of IS NOT NULL",
                 "CREATE INDEX IF NOT EXISTS ix_mov_kind_created ON movements(kind, created_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mov_product_created ON movements(product_id, created_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mov_product_lot ON movements(product_id, location_id, lot)",
@@ -509,27 +529,63 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS ix_mov_customer ON movements(customer_id) WHERE customer_id IS NOT NULL",
                 "CREATE INDEX IF NOT EXISTS ix_mov_lot ON movements(lot) WHERE lot != ''"):
         db.execute(ddl)
-    # stocktakes recorded before the counts table existed: rebuild them from the adjustment notes
-    if not db.execute("SELECT 1 FROM settings WHERE key='counts_backfilled'").fetchone():
-        for m in db.execute("SELECT * FROM movements WHERE kind='ADJUST' AND reversal_of IS NULL AND note LIKE '%Stocktake: counted%'").fetchall():
-            hit = re.search(r"Stocktake: counted (-?[\d.e+]+), system had (-?[\d.e+]+)", m["note"])
-            if hit:
-                db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                           (m["product_id"], m["location_id"], m["lot"] or "", float(hit[2]), float(hit[1]), m["id"], m["operator"], m["created_at"]))
-        db.execute("INSERT INTO settings(key, value) VALUES ('counts_backfilled', '1')")
-    db.execute("DELETE FROM requests WHERE created_at < datetime('now', '-30 days')")
-    if not db.execute("SELECT 1 FROM settings WHERE key='balances_built'").fetchone():
-        rebuild_balances(db)
-        db.execute("INSERT INTO settings(key, value) VALUES ('balances_built', '1')")
-    # cost history starts with today's costs, dated when each product was created (= how stock was valued before)
-    if not db.execute("SELECT 1 FROM settings WHERE key='cost_history_seeded'").fetchone():
-        db.execute("""INSERT INTO cost_history(product_id, cost, source, created_at)
-                      SELECT id, unit_cost, 'start', created_at FROM products WHERE unit_cost IS NOT NULL""")
-        db.execute("INSERT INTO settings(key, value) VALUES ('cost_history_seeded', '1')")
-    db.execute("PRAGMA optimize=0x10002")       # refresh query planner statistics
-    if db.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0:
-        db.execute("INSERT INTO locations(name) VALUES ('Main warehouse')")
-    db.close()
+
+
+def m005_counts_backfill(db):
+    """Stocktakes recorded before the counts table existed: rebuilt from the adjustment notes."""
+    if db.execute("SELECT 1 FROM settings WHERE key='counts_backfilled'").fetchone():
+        return
+    for m in db.execute("SELECT * FROM movements WHERE kind='ADJUST' AND reversal_of IS NULL AND note LIKE '%Stocktake: counted%'").fetchall():
+        hit = re.search(r"Stocktake: counted (-?[\d.e+]+), system had (-?[\d.e+]+)", m["note"])
+        if hit:
+            db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (m["product_id"], m["location_id"], m["lot"] or "", float(hit[2]), float(hit[1]), m["id"], m["operator"], m["created_at"]))
+    db.execute("INSERT INTO settings(key, value) VALUES ('counts_backfilled', '1')")
+
+
+def m006_cost_history(db):
+    """Cost history starts with today's costs, dated when each product was created (how stock was valued before)."""
+    if db.execute("SELECT 1 FROM settings WHERE key='cost_history_seeded'").fetchone():
+        return
+    db.execute("""INSERT INTO cost_history(product_id, cost, source, created_at)
+                  SELECT id, unit_cost, 'start', created_at FROM products WHERE unit_cost IS NOT NULL""")
+    db.execute("INSERT INTO settings(key, value) VALUES ('cost_history_seeded', '1')")
+
+
+def m007_stock_balances(db):
+    """Running stock totals built from the ledger (the triggers keep them up to date from here on)."""
+    if db.execute("SELECT 1 FROM settings WHERE key='balances_built'").fetchone():
+        return
+    db.execute("DELETE FROM stock_balances")
+    db.execute("""INSERT INTO stock_balances(product_id, location_id, lot, qty)
+                  SELECT product_id, location_id, lot, SUM(qty) FROM movements GROUP BY product_id, location_id, lot""")
+    db.execute("INSERT INTO settings(key, value) VALUES ('balances_built', '1')")
+
+
+# (number, what it does, function, runs inside a transaction). Append only; never renumber a released migration.
+MIGRATIONS = [
+    (1, "base schema", m001_base_schema, True),
+    (2, "engineer role", m002_engineer_role, False),
+    (3, "columns from earlier versions", m003_columns, True),
+    (4, "indexes", m004_indexes, True),
+    (5, "stocktake counts from adjustment notes", m005_counts_backfill, True),
+    (6, "cost history", m006_cost_history, True),
+    (7, "running stock totals", m007_stock_balances, True),
+]
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    db = connect()
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        migrations.apply(db, MIGRATIONS, backup=lambda: backup.make(DB_PATH)["name"], log=lambda m: print(m, flush=True))
+        db.execute("DELETE FROM requests WHERE created_at < datetime('now', '-30 days')")
+        db.execute("PRAGMA optimize=0x10002")       # refresh query planner statistics
+        if db.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0:
+            db.execute("INSERT INTO locations(name) VALUES ('Main warehouse')")
+    finally:
+        db.close()
 
 
 class ApiError(Exception):

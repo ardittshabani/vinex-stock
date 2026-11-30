@@ -90,6 +90,7 @@ Quantities are never edited directly: each is the sum of an append-only movement
 | `auth.py` | Login, roles, user management |
 | `backup.py` | Automatic and manual database backups, off-site upload |
 | `notify.py` | Email / Telegram alerts and the weekly report |
+| `migrations.py` | Numbered database migrations |
 | `xlsx.py` | Minimal Excel (.xlsx) writer, standard library only |
 | `costing.py` | Standard cost from engineering norms, prices from margin |
 | `railway.json` | Railway health check and restart policy |
@@ -112,6 +113,14 @@ Open the site in Chrome or Edge and click the install icon in the address bar (o
 ## Prodata
 
 Not connected yet; the app works fully without it. Movements carry a `prodata_synced` flag and products a `prodata_code`, so the sync can be added in `prodata.py` once the Prodata API documentation is available. Note: a cloud-hosted app can only reach Prodata if Prodata's API is reachable from the internet.
+
+## Database upgrades
+
+The database records which version it is at. On start-up the app runs any newer numbered migrations (`MIGRATIONS` in `app.py`, mechanism in `migrations.py`) in order, each in its own transaction, after taking a backup. If one fails, it is rolled back and the app does not start: the log names the migration and the backup, so the old version can be put back or the problem fixed. Databases from before numbered migrations upgrade the same way. To change the database, append a migration with the next number; never edit or renumber one that has been released.
+
+## Automatic checks
+
+Every pull request runs the API tests on Linux and Windows and a browser smoke test (`tests/e2e/smoke.cjs`) in GitHub Actions (`.github/workflows/ci.yml`). Run them locally with `python -m unittest test_app` and, after `npm install playwright && npx playwright install chromium`, `node tests/e2e/smoke.cjs`.
 
 ## Good to know
 

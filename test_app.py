@@ -1508,3 +1508,102 @@ class MovementPagingTests(unittest.TestCase):
         ids = [m["id"] for m in first + second + third]
         self.assertEqual(ids, sorted(ids, reverse=True))
         self.assertEqual(len(set(ids)), 7)
+
+
+OLD_SCHEMA = """
+CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
+    spec TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT 'pcs', min_stock REAL NOT NULL DEFAULT 0, unit_cost REAL, prodata_code TEXT,
+    active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE locations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE movements(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products(id),
+    location_id INTEGER NOT NULL REFERENCES locations(id), kind TEXT NOT NULL CHECK(kind IN ('IN','OUT','ADJUST','TRANSFER_IN','TRANSFER_OUT')),
+    qty REAL NOT NULL, lot TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '', transfer_id TEXT, prodata_synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE INDEX ix_mov_product ON movements(product_id, location_id);
+CREATE INDEX ix_mov_created ON movements(created_at);
+CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin','staff','viewer')), active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO products(sku, name, unit_cost) VALUES ('OLD-1', 'Old bolt', 0.05), ('OLD-2', 'Old nut', NULL);
+INSERT INTO locations(name) VALUES ('Main warehouse'), ('Rack 1');
+INSERT INTO movements(product_id, location_id, kind, qty, lot) VALUES (1, 1, 'IN', 100, 'A'), (1, 2, 'IN', 40, ''), (2, 1, 'IN', 9, '');
+INSERT INTO movements(product_id, location_id, kind, qty, lot, note) VALUES (1, 1, 'ADJUST', -3, 'A', 'Stocktake: counted 97, system had 100');
+INSERT INTO users(username, password_hash, role) VALUES ('boss', 'x', 'admin'), ('worker', 'y', 'staff');
+"""
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "old.db")
+        db = sqlite3.connect(self.path)
+        db.executescript(OLD_SCHEMA)
+        db.close()
+        self.saved_path, self.saved_dir = stock.DB_PATH, os.environ["VINEX_BACKUP_DIR"]
+        stock.DB_PATH = self.path
+        os.environ["VINEX_BACKUP_DIR"] = os.path.join(self.dir, "backups")      # this test's own backups only
+        self.backups = lambda: len(stock.backup.listing(stock.DB_PATH))
+
+    def tearDown(self):
+        stock.DB_PATH = self.saved_path
+        os.environ["VINEX_BACKUP_DIR"] = self.saved_dir
+
+    def test_fresh_database_is_at_the_latest_version(self):
+        stock.DB_PATH = os.path.join(self.dir, "new.db")
+        stock.init_db()
+        db = stock.connect()
+        self.assertEqual(stock.migrations.version(db), len(stock.MIGRATIONS))
+        self.assertTrue(stock.migrations.has_column(db, "products", "sell_price"))
+        db.close()
+        self.assertEqual(self.backups(), 0)                                   # nothing to back up on a new database
+
+    def test_oldest_database_upgrades_with_data_kept(self):
+        before = self.backups()
+        stock.init_db()
+        db = stock.connect()
+        self.assertEqual(stock.migrations.version(db), len(stock.MIGRATIONS))
+        self.assertEqual(self.backups(), before + 1)                          # backed up before upgrading
+        self.assertEqual([r["sku"] for r in db.execute("SELECT sku FROM products ORDER BY id")], ["OLD-1", "OLD-2"])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM movements").fetchone()[0], 4)
+        for t, c in (("products", "barcode"), ("products", "supplier_id"), ("movements", "customer_id"), ("movements", "unit_cost")):
+            self.assertTrue(stock.migrations.has_column(db, t, c), (t, c))
+        self.assertEqual(stock.check_balances(db), [])                        # running totals built from the ledger
+        self.assertEqual(db.execute("SELECT qty FROM stock_balances WHERE product_id=1 AND location_id=1 AND lot='A'").fetchone()[0], 97)
+        self.assertEqual(db.execute("SELECT system_qty, counted FROM counts").fetchone()[:], (100, 97))   # old stocktake recovered
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM cost_history").fetchone()[0], 1)
+        self.assertEqual([r["username"] for r in db.execute("SELECT username FROM users ORDER BY id")], ["boss", "worker"])
+        db.execute("INSERT INTO users(username, password_hash, role) VALUES ('eng', 'h', 'engineer')")
+        db.execute("INSERT INTO movements(product_id, location_id, kind, qty) VALUES (2, 2, 'IN', 5)")   # triggers work
+        self.assertEqual(stock.check_balances(db), [])
+        db.close()
+        stock.init_db()                                                        # second start: nothing to do, no new backup
+        self.assertEqual(self.backups(), before + 1)
+
+    def test_failed_migration_rolls_back_and_stops_start_up(self):
+        stock.init_db()
+        latest = len(stock.MIGRATIONS)
+
+        def boom(db):
+            db.execute("CREATE TABLE half_done(x)")
+            raise RuntimeError("disk on fire")
+        stock.MIGRATIONS.append((latest + 1, "broken", boom, True))
+        try:
+            with self.assertRaises(stock.migrations.MigrationFailed) as e:
+                stock.init_db()
+            self.assertIn(f"migration {latest + 1} (broken) failed", str(e.exception))
+        finally:
+            stock.MIGRATIONS.pop()
+        db = stock.connect()
+        self.assertEqual(stock.migrations.version(db), latest)
+        self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='half_done'").fetchone())
+        db.close()
+
+    def test_numbering_and_statement_splitting(self):
+        with self.assertRaises(ValueError):
+            stock.migrations.apply(stock.connect(), [(1, "a", lambda db: None, True), (3, "c", lambda db: None, True)])
+        parts = stock.migrations.statements("CREATE TABLE a(x); CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END; SELECT 3;")
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(parts[1].startswith("CREATE TRIGGER") and parts[1].endswith("END;"))

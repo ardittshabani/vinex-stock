@@ -2,7 +2,8 @@
 
 Roles
     admin   - everything, including products, locations, imports and users
-    staff   - view everything and book stock movements (receive / issue / transfer / stocktake)
+    staff   - view everything, book stock movements (receive / issue / transfer / stocktake)
+              and receive goods against purchase orders
     viewer  - read-only
 
 Every /api route except /api/login requires a signed-in user. The username of the
@@ -34,6 +35,7 @@ MIN_PASSWORD, MAX_PASSWORD = 8, 128
 MAX_FAILS, LOCK_SECONDS = 5, 300
 SESSION_DAYS = 7
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
+STAFF_RECEIVE_RE = re.compile(r"^/api/purchase-orders/\d+/receive$")  # staff book goods in against an order
 ON_RAILWAY = any(k.startswith("RAILWAY_") for k in os.environ)
 
 _fails = {}  # (ip, username) -> [failed count, locked until]
@@ -55,11 +57,11 @@ def allowed(role, method, path):
         return True
     if path == "/api/logout" or path == "/api/me/password":
         return True
-    if path.startswith("/api/users"):
+    if path.startswith(("/api/users", "/api/admin/")):   # users and database backups: admin only, also for reading
         return False
     if method in ("GET", "HEAD"):
         return True
-    return role == "staff" and method == "POST" and path == "/api/movements"
+    return role == "staff" and method == "POST" and (path == "/api/movements" or bool(STAFF_RECEIVE_RE.match(path)))
 
 
 def _secret_key(connect):

@@ -27,6 +27,7 @@ Other devices on the same Wi-Fi/LAN: start with `set VINEX_HOST=0.0.0.0` and ope
    If you don't set `VINEX_ADMIN_PASSWORD`, a random one is printed once in the deploy log.
 4. Keep **one instance** (SQLite is a single file).
 5. Optional: set the health-check path to `/healthz`.
+6. Backups run by themselves once a day into `/data/backups` (on the volume). Optional variables: `VINEX_BACKUP_HOURS` (default `24`, `0` turns it off), `VINEX_BACKUP_KEEP` (default `14`), `VINEX_BACKUP_DIR`.
 
 Locked out? Set `VINEX_ADMIN_PASSWORD` to a new password and `VINEX_ADMIN_RESET=1`, redeploy, sign in, then **remove `VINEX_ADMIN_RESET`**.
 
@@ -36,8 +37,8 @@ Admins manage users in the **Users** tab.
 
 | Role | Can do |
 |---|---|
-| `admin` | everything: products, locations, CSV imports, users |
-| `staff` | view everything, book movements (receive / issue / transfer / stocktake) |
+| `admin` | everything: products, locations, CSV imports, suppliers, purchase orders, users, backups |
+| `staff` | view everything, book movements (receive / issue / transfer / stocktake), receive goods against purchase orders |
 | `viewer` | read-only |
 
 Every movement records the signed-in user. Passwords are hashed; 5 wrong attempts lock that user from that address for 5 minutes; changing or resetting a password signs out that user's other sessions; sessions last 7 days.
@@ -52,6 +53,9 @@ Every movement records the signed-in user. Passwords are hashed; 5 wrong attempt
 - **Delete a product** (admin) – Products → Edit → Delete. A product with no movements is removed straight away. If it has movements you are asked a second time, and deleting it then also permanently deletes its movements and stocktake counts. A product that is the raw material of another product can't be deleted until that link is cleared. To keep the history, untick *Active* instead.
 - **Reverse a movement** (admin) – books an opposite entry instead of deleting; both legs of a transfer are reversed, and it is refused if it would make stock negative.
 - **Insights** (data science, from the movement history) – demand per day with a 4-week trend, days of stock left and expected stock-out date, reorder point with safety stock (95% service level, adjustable supplier lead time), suggested order quantity, 30-day forecast (exponential smoothing), ABC (usage value) and XYZ (demand variability) classes, slow-moving stock, unusual movements (outlier issues, large stocktake losses), and raw material needed: link a finished product to its wire rod with the kg per 1,000 pcs (Products → Edit → Made from, or the `material_sku` / `material_per_1000` CSV columns) and Insights shows how much material production needs now and per 30 days, how long it lasts, and what to order. A second view, *Value and turnover*, shows stock value by month and category, inventory turnover and days of inventory per category and product (CSV download). The **Analytics** section adds an overview with period comparison, a product deep-dive with forecast, warehouse activity and stocktake accuracy (`analytics.py`, endpoints under `/api/analytics/`). See `ROADMAP.md` for what comes next. Downloadable as CSV. Logic in `insights.py`, standard library only.
+- **Purchase orders** (*Blerjet*) – suppliers with contact details and their usual lead time; purchase orders numbered `PO-2026-0001`, built by hand or in one click from the reorder advice (*Nga këshillat e riporositjes*). Draft → sent → partly received → received; an order that will not be completed can be closed, one with nothing received cancelled. Staff receive goods against the order (quantity that really arrived, lot / heat number, delivery note), which books normal receipts with the PO number as reference; reversing such a receipt reopens the order. Quantities still on order show on the Stock list and are counted by the reorder advice, so an item is not suggested twice. The supplier page shows the lead time each supplier really delivers in. Orders print for sending to the supplier.
+- **No double bookings** – every save carries a one-time id; a double tap or a retry after a dropped connection is booked once. Save buttons are locked while saving.
+- **Backups** (admin, *Kopjet rezervë*) – automatic daily copy of the whole database (kept 14), *Back up now*, and download of any copy or of the live database. The copies sit on the same disk as the database, so download one every week and keep it elsewhere. Restore: stop the app, put the backup (unzipped) in place of `stock.db`, delete `stock.db-wal` / `stock.db-shm`, start the app.
 - **Dashboard** – low / out of stock, stock value, 14-day activity chart, recent movements, reorder list (CSV download). **Stock** view with sortable columns, per-location and per-lot detail, per-product history. Tables become cards on phones.
 - **CSV** – import products (columns include `barcode`), import opening stock (go-live), export stock, movements and the reorder list.
 
@@ -63,6 +67,7 @@ Quantities are never edited directly: each is the sum of an append-only movement
 |---|---|
 | `app.py` | Flask server, API, SQLite database |
 | `auth.py` | Login, roles, user management |
+| `backup.py` | Automatic and manual database backups |
 | `static/index.html` | The whole UI (no build step), works on phone screens |
 | `insights.py` | Analytics behind the Insights page |
 | `prodata.py` | Placeholder for the Prodata integration |
@@ -85,6 +90,6 @@ Not connected yet; the app works fully without it. Movements carry a `prodata_sy
 
 ## Good to know
 
-- **Back up `stock.db`** (on Railway: the volume's file; also export CSVs regularly).
+- **Keep an off-site copy**: the app backs itself up daily, but on the same disk. Download a backup weekly from *Kopjet rezervë*.
 - Prices are shown in €.
 - Cookies are marked secure automatically on Railway; for other HTTPS hosts set `VINEX_COOKIE_SECURE=1` and `VINEX_BEHIND_PROXY=1`.

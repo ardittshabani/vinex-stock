@@ -7,6 +7,8 @@ _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
 os.environ["VINEX_STOCK_DB"] = _tmp.name
 os.environ["VINEX_ADMIN_PASSWORD"] = "test-admin-pw"
+os.environ["VINEX_BACKUP_HOURS"] = "0"          # no background thread in tests
+os.environ["VINEX_BACKUP_DIR"] = tempfile.mkdtemp()
 
 import app as stock  # noqa: E402  (must come after the env vars)
 import auth  # noqa: E402
@@ -24,7 +26,7 @@ def client_as(username, password):
 class StockTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main'),('Packing')")
         db.close()
@@ -58,6 +60,35 @@ class StockTests(unittest.TestCase):
         self.move("IN", 100, lot="B")
         self.assertEqual(self.move("OUT", 150, lot="A").status_code, 400)  # only 100 in lot A
         self.assertEqual(self.move("OUT", 150).status_code, 201)           # no lot -> whole location
+
+    def test_lot_issue_cannot_take_location_below_zero(self):
+        self.move("IN", 10, lot="A")
+        self.assertEqual(self.move("OUT", 10).status_code, 201)                # no lot: location now empty
+        self.assertEqual(self.move("OUT", 5, lot="A").status_code, 400)        # lot A still says 10, location has 0
+        self.assertEqual(self.move("TRANSFER", 5, lot="A", to_location_id=self.pack).status_code, 400)
+        self.assertEqual(self.total(), 0)
+
+    def test_infinite_and_nan_quantities_rejected(self):
+        for bad in ("inf", "-inf", "nan", 1e999):
+            r = self.move("IN", bad)
+            self.assertEqual(r.status_code, 400, bad)
+        self.assertEqual(self.move("ADJUST", counted="inf").status_code, 400)
+        r = self.c.post("/api/products", json={"sku": "X9", "name": "x", "unit_cost": "inf", "min_stock": "nan"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.total(), 0)
+
+    def test_malformed_import_body_is_a_400(self):
+        self.assertEqual(self.c.post("/api/import/products", json=[1]).status_code, 400)
+        self.assertEqual(self.c.post("/api/import/products", json={"csv": 5}).status_code, 400)
+
+    def test_csv_export_neutralises_formulas(self):
+        self.c.post("/api/products", json={"sku": "=1+1", "name": "@SUM(A1)"})
+        self.move("IN", 5)
+        self.move("OUT", 2)
+        body = self.c.get("/api/export/stock.csv").get_data(as_text=True)
+        self.assertIn("'=1+1,'@SUM(A1)", body)
+        moves = self.c.get("/api/export/movements.csv").get_data(as_text=True)
+        self.assertIn(",-2.0,", moves)                                          # negative numbers stay numbers
 
     def test_transfer_moves_stock_and_keeps_total(self):
         self.move("IN", 300, lot="L1")
@@ -230,7 +261,7 @@ class AuthTests(unittest.TestCase):
         for name, role in (("sam", "staff"), ("vic", "viewer")):
             cls.admin.post("/api/users", json={"username": name, "password": "password-" + name, "role": role})
         db = stock.connect()
-        db.execute("DELETE FROM counts"); db.execute("DELETE FROM movements"); db.execute("DELETE FROM products"); db.execute("DELETE FROM locations")
+        db.execute("DELETE FROM counts"); db.execute("DELETE FROM movements"); db.execute("DELETE FROM po_lines"); db.execute("DELETE FROM purchase_orders"); db.execute("DELETE FROM products"); db.execute("DELETE FROM locations")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         db.close()
         cls.pid = cls.admin.post("/api/products", json={"sku": "AUTH1", "name": "Auth bolt"}).get_json()["id"]
@@ -364,7 +395,7 @@ class InsightsTests(unittest.TestCase):
         import insights
         self.insights, self.today = insights, date.today()
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         loc = db.execute("SELECT id FROM locations").fetchone()[0]
@@ -446,7 +477,7 @@ class MaterialTests(unittest.TestCase):
     def setUp(self):
         from datetime import date, timedelta
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         db.close()
@@ -513,7 +544,7 @@ class ValueTurnoverTests(unittest.TestCase):
     def setUp(self):
         from datetime import date, timedelta
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         loc = db.execute("SELECT id FROM locations").fetchone()[0]
@@ -549,7 +580,7 @@ class CacheTests(unittest.TestCase):
     def test_saving_a_movement_refreshes_cached_numbers(self):
         c = client_as("admin", ADMIN_PW)
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         loc = db.execute("INSERT INTO locations(name) VALUES ('Main')").lastrowid
         db.close()
@@ -572,7 +603,7 @@ class AnalyticsTests(unittest.TestCase):
         from datetime import date, timedelta
         self.today = date.today()
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         self.loc = db.execute("INSERT INTO locations(name) VALUES ('Main')").lastrowid
         self.loc2 = db.execute("INSERT INTO locations(name) VALUES ('Hall B')").lastrowid
@@ -653,7 +684,7 @@ class AnalyticsTests(unittest.TestCase):
 class UnitTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         self.loc = db.execute("INSERT INTO locations(name) VALUES ('Main')").lastrowid
         db.commit(); db.close()
@@ -676,7 +707,7 @@ class UnitTests(unittest.TestCase):
 class OpeningStockTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("counts", "movements", "products", "locations"):
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.commit(); db.close()
         self.c = client_as("admin", ADMIN_PW)
@@ -696,3 +727,235 @@ class OpeningStockTests(unittest.TestCase):
         self.assertAlmostEqual(o["stock"]["value"], 1998.5 * 10.45 + 320 * 1.4583, places=2)
         bad = self.c.post("/api/import/opening-stock", json={"csv": "sku,location,qty,date\nB1,Magazina kryesore,1,2099-01-01\n"})
         self.assertEqual(bad.status_code, 400)
+
+
+class DoubleBookingTests(unittest.TestCase):
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("INSERT INTO locations(name) VALUES ('Main')")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.pid = self.c.post("/api/products", json={"sku": "D1", "name": "Nut"}).get_json()["id"]
+        self.loc = self.c.get("/api/locations").get_json()[0]["id"]
+
+    def post(self, **kw):
+        return self.c.post("/api/movements", json={"kind": "IN", "product_id": self.pid, "location_id": self.loc, "qty": 5, **kw})
+
+    def total(self):
+        return self.c.get("/api/stock").get_json()[0]["total"]
+
+    def test_same_client_id_books_once(self):
+        a, b = self.post(client_id="tap-0001-abcdef"), self.post(client_id="tap-0001-abcdef")
+        self.assertEqual((a.status_code, b.status_code), (201, 201))
+        self.assertEqual(a.get_json(), b.get_json())
+        self.assertEqual(self.total(), 5)
+        self.post(client_id="tap-0002-abcdef")
+        self.post()                                                   # no id: old clients still work
+        self.assertEqual(self.total(), 15)
+
+    def test_failed_request_can_be_retried_with_same_id(self):
+        r = self.c.post("/api/movements", json={"kind": "OUT", "product_id": self.pid, "location_id": self.loc, "qty": 5, "client_id": "retry-000001"})
+        self.assertEqual(r.status_code, 400)                          # nothing on hand: refused, and not remembered
+        self.post()
+        r = self.c.post("/api/movements", json={"kind": "OUT", "product_id": self.pid, "location_id": self.loc, "qty": 5, "client_id": "retry-000001"})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(self.total(), 0)
+
+    def test_ids_are_per_user_and_validated(self):
+        self.assertEqual(self.post(client_id="short").status_code, 400)
+        self.assertEqual(self.post(client_id=123456789).status_code, 400)
+        self.c.post("/api/users", json={"username": "dbl", "password": "dbl-pass-1", "role": "staff"})
+        other = client_as("dbl", "dbl-pass-1")
+        self.post(client_id="shared-id-0001")
+        other.post("/api/movements", json={"kind": "IN", "product_id": self.pid, "location_id": self.loc, "qty": 5, "client_id": "shared-id-0001"})
+        self.assertEqual(self.total(), 10)
+
+    def test_stocktake_replay(self):
+        self.post()
+        a = self.c.post("/api/movements", json={"kind": "ADJUST", "product_id": self.pid, "location_id": self.loc, "counted": 3, "client_id": "count-000001"})
+        b = self.c.post("/api/movements", json={"kind": "ADJUST", "product_id": self.pid, "location_id": self.loc, "counted": 3, "client_id": "count-000001"})
+        self.assertEqual(a.get_json(), b.get_json())
+        self.assertEqual(self.total(), 3)
+        db = stock.connect()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM counts").fetchone()[0], 1)
+        db.close()
+
+
+class PurchaseOrderTests(unittest.TestCase):
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "movements", "po_lines", "purchase_orders", "suppliers", "products", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM users WHERE username != 'admin'")
+        db.execute("INSERT INTO locations(name) VALUES ('Main')")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.bolt = self.c.post("/api/products", json={"sku": "P1", "name": "Bolt", "unit": "pcs", "unit_cost": 0.1}).get_json()["id"]
+        self.rod = self.c.post("/api/products", json={"sku": "R1", "name": "Wire rod"}).get_json()["id"]
+        self.loc = self.c.get("/api/locations").get_json()[0]["id"]
+        self.sup = self.c.post("/api/suppliers", json={"name": "Steel Co", "lead_days": 21}).get_json()["id"]
+
+    def make(self, send=True, **kw):
+        body = {"supplier_id": self.sup, "send": send, "expected_date": "2026-01-15",
+                "lines": [{"product_id": self.bolt, "qty": 1000, "unit_cost": 0.09}, {"product_id": self.rod, "qty": 500.5}], **kw}
+        r = self.c.post("/api/purchase-orders", json=body)
+        self.assertEqual(r.status_code, 201, r.get_json())
+        return r.get_json()["id"]
+
+    def po(self, pid):
+        return self.c.get(f"/api/purchase-orders/{pid}").get_json()
+
+    def receive(self, pid, lines, client=None, **kw):
+        return (client or self.c).post(f"/api/purchase-orders/{pid}/receive", json={"location_id": self.loc, "lines": lines, **kw})
+
+    def test_numbering_and_validation(self):
+        a, b = self.make(), self.make(send=False)
+        self.assertRegex(self.po(a)["number"], r"^PO-\d{4}-0001$")
+        self.assertTrue(self.po(b)["number"].endswith("-0002"))
+        self.assertEqual(self.po(b)["status"], "draft")
+        self.assertEqual(self.po(a)["value"], 90)
+        bad = [{"lines": []}, {"lines": [{"product_id": self.bolt, "qty": 1.5}]},   # pieces are whole numbers
+               {"lines": [{"product_id": self.bolt, "qty": 1}, {"product_id": self.bolt, "qty": 2}]}, {"supplier_id": 999}]
+        for b_ in bad:
+            self.assertEqual(self.c.post("/api/purchase-orders", json={"supplier_id": self.sup, **b_}).status_code, 400, b_)
+
+    def test_receive_partial_then_full_and_reverse(self):
+        pid = self.make()
+        lines = {l["sku"]: l for l in self.po(pid)["lines"]}
+        r = self.receive(pid, [{"line_id": lines["P1"]["id"], "qty": 400, "lot": "H1"}], reference="DN-7")
+        self.assertEqual(r.get_json()["status"], "partial")
+        po = self.po(pid)
+        self.assertEqual({l["sku"]: l["remaining"] for l in po["lines"]}, {"P1": 600, "R1": 500.5})
+        self.assertEqual(po["receipts"][0]["reference"], po["number"] + " / DN-7")
+        self.assertEqual(po["receipts"][0]["lot"], "H1")
+        stock_ = {s["sku"]: s for s in self.c.get("/api/stock").get_json()}
+        self.assertEqual((stock_["P1"]["total"], stock_["P1"]["on_order"]), (400, 600))
+        r = self.receive(pid, [{"line_id": lines["P1"]["id"], "qty": 600}, {"line_id": lines["R1"]["id"], "qty": 500.5}])
+        self.assertEqual(r.get_json()["status"], "received")
+        self.assertEqual(self.c.get("/api/stock").get_json()[0]["on_order"], 0)
+        self.assertEqual(self.receive(pid, [{"line_id": lines["P1"]["id"], "qty": 1}]).status_code, 400)  # closed for receipts
+        # reversing a receipt reopens the order
+        mid = self.po(pid)["receipts"][-1]["id"]
+        self.assertEqual(self.c.post(f"/api/movements/{mid}/reverse", json={}).status_code, 201)
+        self.assertEqual(self.po(pid)["status"], "partial")
+        self.assertEqual({l["sku"]: l["remaining"] for l in self.po(pid)["lines"]}["R1"], 500.5)
+
+    def test_receive_rules(self):
+        draft = self.make(send=False)
+        line = self.po(draft)["lines"][0]["id"]
+        self.assertEqual(self.receive(draft, [{"line_id": line, "qty": 1}]).status_code, 400)   # not sent yet
+        pid = self.make()
+        other = self.po(pid)["lines"][0]["id"]
+        self.assertEqual(self.receive(pid, [{"line_id": line, "qty": 1}]).status_code, 400)     # line of another order
+        self.assertEqual(self.receive(pid, [{"line_id": other, "qty": 0}]).status_code, 400)    # nothing to book
+        self.assertEqual(self.receive(pid, [{"line_id": other, "qty": 2.5}]).status_code, 400)  # whole pieces
+
+    def test_receive_twice_with_same_id_books_once(self):
+        pid = self.make()
+        line = self.po(pid)["lines"][0]["id"]
+        for _ in range(2):
+            self.assertEqual(self.receive(pid, [{"line_id": line, "qty": 100}], client_id="recv-00000001").status_code, 201)
+        self.assertEqual(self.po(pid)["lines"][0]["received"], 100)
+
+    def test_status_changes_and_editing(self):
+        draft = self.make(send=False)
+        self.assertEqual(self.c.post(f"/api/purchase-orders/{draft}/status", json={"status": "closed"}).status_code, 400)
+        r = self.c.put(f"/api/purchase-orders/{draft}", json={"supplier_id": self.sup, "lines": [{"product_id": self.rod, "qty": 7}], "note": "x"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([l["qty"] for l in self.po(draft)["lines"]], [7])
+        self.assertEqual(self.c.post(f"/api/purchase-orders/{draft}/status", json={"status": "ordered"}).status_code, 200)
+        self.assertIsNotNone(self.po(draft)["order_date"])
+        line = self.po(draft)["lines"][0]["id"]
+        self.receive(draft, [{"line_id": line, "qty": 3}])
+        self.assertEqual(self.c.put(f"/api/purchase-orders/{draft}", json={"lines": [{"product_id": self.rod, "qty": 9}]}).status_code, 400)
+        self.assertEqual(self.c.post(f"/api/purchase-orders/{draft}/status", json={"status": "cancelled"}).status_code, 400)
+        self.assertEqual(self.c.post(f"/api/purchase-orders/{draft}/status", json={"status": "closed"}).status_code, 200)
+        self.assertEqual(self.c.get("/api/stock").get_json()[1]["on_order"], 0)               # closed: no longer expected
+        open_ = self.c.get("/api/purchase-orders?status=open").get_json()
+        self.assertEqual(open_, [])
+
+    def test_roles(self):
+        pid = self.make()
+        line = self.po(pid)["lines"][0]["id"]
+        self.c.post("/api/users", json={"username": "store1", "password": "store-pass-1", "role": "staff"})
+        self.c.post("/api/users", json={"username": "look1", "password": "look-pass-1", "role": "viewer"})
+        staff, viewer = client_as("store1", "store-pass-1"), client_as("look1", "look-pass-1")
+        self.assertEqual(self.receive(pid, [{"line_id": line, "qty": 1}], client=staff).status_code, 201)
+        self.assertEqual(staff.post("/api/purchase-orders", json={"supplier_id": self.sup}).status_code, 403)
+        self.assertEqual(staff.post("/api/suppliers", json={"name": "X"}).status_code, 403)
+        self.assertEqual(self.receive(pid, [{"line_id": line, "qty": 1}], client=viewer).status_code, 403)
+        self.assertEqual(viewer.get("/api/purchase-orders").status_code, 200)
+
+    def test_reorder_advice_counts_what_is_on_order(self):
+        db = stock.connect()
+        for i in range(40):   # steady use of 10 pcs a day, nothing left
+            db.execute("INSERT INTO movements(product_id, location_id, kind, qty, created_at) VALUES (?,?,?,?, datetime('now','localtime', ?))",
+                       (self.bolt, self.loc, "IN" if i == 0 else "OUT", 400 if i == 0 else -10, f"-{40 - i} days"))
+        db.close()
+        item = lambda: next(i for i in self.c.get("/api/insights").get_json()["items"] if i["sku"] == "P1")
+        self.assertEqual(item()["status"], "order_now")
+        self.c.post("/api/purchase-orders", json={"supplier_id": self.sup, "send": True, "lines": [{"product_id": self.bolt, "qty": 1000}]})
+        self.assertEqual(item()["on_order"], 1000)
+        self.assertEqual(item()["order_qty"], 0)
+        self.assertNotEqual(item()["status"], "order_now")
+
+    def test_supplier_lead_time_and_delete_guard(self):
+        pid = self.make()
+        db = stock.connect()
+        db.execute("UPDATE purchase_orders SET order_date=date('now','localtime','-12 days') WHERE id=?", (pid,))
+        db.close()
+        lines = self.po(pid)["lines"]
+        self.receive(pid, [{"line_id": l["id"], "qty": l["qty"]} for l in lines])
+        s = self.c.get("/api/suppliers").get_json()[0]
+        self.assertEqual((s["actual_lead_days"], s["deliveries"]), (12, 1))
+        self.assertEqual(self.c.post("/api/suppliers", json={"name": "steel co"}).status_code, 409)
+        self.assertEqual(self.c.delete(f"/api/products/{self.rod}", json={"with_history": True}).status_code, 409)
+
+
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        self.c = client_as("admin", ADMIN_PW)
+
+    def test_make_list_download_and_prune(self):
+        import gzip, sqlite3, time
+        os.environ["VINEX_BACKUP_KEEP"] = "2"
+        try:
+            names = []
+            for _ in range(3):
+                r = self.c.post("/api/admin/backups", json={})
+                self.assertEqual(r.status_code, 201)
+                names.append(r.get_json()["name"])
+                time.sleep(1.05)                                  # names have one-second resolution
+            listed = [b["name"] for b in self.c.get("/api/admin/backups").get_json()["backups"]]
+            self.assertEqual(listed, names[:0:-1])                # newest first, oldest pruned
+        finally:
+            del os.environ["VINEX_BACKUP_KEEP"]
+        r = self.c.get(f"/api/admin/backups/{listed[0]}")
+        self.assertEqual(r.status_code, 200)
+        path = os.path.join(stock.backup.settings(stock.DB_PATH)["dir"], "check.db")
+        with open(path, "wb") as f:
+            f.write(gzip.decompress(r.get_data()))
+        r.close()
+        db = sqlite3.connect(path)
+        self.assertEqual(db.execute("SELECT username FROM users WHERE username='admin'").fetchone()[0], "admin")
+        db.close()
+        os.remove(path)
+        self.assertEqual(self.c.get("/api/admin/backups/..%2Fstock.db").status_code, 404)
+        fresh = self.c.get("/api/admin/backup-now.db")
+        self.assertTrue(fresh.get_data().startswith(b"SQLite format 3"))
+
+    def test_only_admin(self):
+        self.c.post("/api/users", json={"username": "look2", "password": "look-pass-2", "role": "viewer"})
+        v = client_as("look2", "look-pass-2")
+        self.assertEqual(v.get("/api/admin/backups").status_code, 403)
+        self.assertEqual(v.get("/api/admin/backup-now.db").status_code, 403)
+
+    def test_due(self):
+        os.environ["VINEX_BACKUP_HOURS"] = "24"
+        try:
+            self.c.post("/api/admin/backups", json={})
+            self.assertFalse(stock.backup.due(stock.DB_PATH))
+        finally:
+            os.environ["VINEX_BACKUP_HOURS"] = "0"

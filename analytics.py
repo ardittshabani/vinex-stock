@@ -325,3 +325,49 @@ def stocktake(db, f):
                          "diff": round(r["diff"], 3), "value": round(r["diff"] * r["cost"], 2), "operator": r["operator"]}
                         for r in rows if not tol(r)][:50],
     }
+
+
+def customers(db, f):
+    """Demand per customer: what each customer took in the period, compared with the period before
+    (same length), the products they take most, and an early warning when a regular customer takes much less."""
+    days = (f["end"] - f["start"]).days + 1
+    prev = {"start": f["start"] - timedelta(days=days), "end": f["start"] - timedelta(days=1)}
+
+    def per_customer(start, end):
+        w, a = _where(f, start, end)
+        return {r["cid"]: r for r in db.execute(
+            f"""SELECT m.customer_id AS cid, c.name, COUNT(*) AS lines, -SUM(m.qty * COALESCE(p.unit_cost, 0)) AS value,
+                       COUNT(DISTINCT m.product_id) AS products, MAX(m.created_at) AS last
+                FROM movements m JOIN products p ON p.id = m.product_id LEFT JOIN customers c ON c.id = m.customer_id
+                WHERE m.kind = 'OUT' AND {w} AND {CLEAN} GROUP BY m.customer_id""", a)}
+
+    now, before = per_customer(f["start"], f["end"]), per_customer(prev["start"], prev["end"])
+    w, a = _where(f)
+    top = {}
+    for r in db.execute(
+            f"""SELECT m.customer_id AS cid, p.sku, p.name, p.unit, -SUM(m.qty) AS qty, -SUM(m.qty * COALESCE(p.unit_cost, 0)) AS value
+                FROM movements m JOIN products p ON p.id = m.product_id
+                WHERE m.kind = 'OUT' AND {w} AND {CLEAN} GROUP BY m.customer_id, m.product_id ORDER BY value DESC""", a):
+        lst = top.setdefault(r["cid"], [])
+        if len(lst) < 5:
+            lst.append({"sku": r["sku"], "name": r["name"], "unit": r["unit"], "qty": round(r["qty"], 3), "value": round(r["value"] or 0, 2)})
+    rows = []
+    for cid in set(now) | set(before):
+        n, b = now.get(cid), before.get(cid)
+        value, prev_value = round((n["value"] if n else 0) or 0, 2), round((b["value"] if b else 0) or 0, 2)
+        change = _pct(value, prev_value)
+        rows.append({"id": cid, "name": (n or b)["name"] or "Pa klient", "value": value, "prev_value": prev_value, "change_pct": change,
+                     "lines": n["lines"] if n else 0, "products": n["products"] if n else 0, "last": (n or b)["last"],
+                     "dropping": bool(cid is not None and prev_value > 0 and (change is not None and change <= -30)),
+                     "top": top.get(cid, [])})
+    rows.sort(key=lambda r: (-r["value"], -r["prev_value"]))
+    total = sum(r["value"] for r in rows)
+    named = sum(r["value"] for r in rows if r["id"] is not None)
+    for r in rows:
+        r["share"] = round(r["value"] / total * 100, 1) if total else 0
+    return {"period": {"from": f["start"].isoformat(), "to": f["end"].isoformat(),
+                       "prev_from": prev["start"].isoformat(), "prev_to": prev["end"].isoformat()},
+            "summary": {"customers": sum(1 for r in rows if r["id"] is not None and r["value"] > 0), "value": round(total, 2),
+                        "with_customer_pct": round(named / total * 100, 1) if total else None,
+                        "dropping": sum(1 for r in rows if r["dropping"])},
+            "customers": rows}

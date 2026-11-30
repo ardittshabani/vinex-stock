@@ -7,19 +7,22 @@ import csv
 import functools
 import gzip
 import io
+import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-from flask import Flask, Response, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, got_request_exception, jsonify, request, send_from_directory
 
 import analytics
 import auth
 import backup
 import insights
+import notify
 import prodata
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -125,10 +128,67 @@ CREATE TABLE IF NOT EXISTS po_lines(
     unit_cost REAL
 );
 CREATE INDEX IF NOT EXISTS ix_po_lines_po ON po_lines(po_id);
+CREATE TABLE IF NOT EXISTS customers(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS cost_history(      -- every change of a product's cost, so past stock is valued at the cost of its time
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    cost REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS ix_cost_history ON cost_history(product_id, created_at);
+CREATE TABLE IF NOT EXISTS audit(               -- who changed products, users, settings ... (movements are their own log)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    username TEXT NOT NULL DEFAULT '',
+    entity TEXT NOT NULL,
+    entity_id INTEGER,
+    label TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS ix_audit_created ON audit(created_at);
+CREATE TABLE IF NOT EXISTS lot_files(           -- mill certificates (EN 10204 3.1) and other papers of a lot / heat number
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lot TEXT NOT NULL COLLATE NOCASE,
+    product_id INTEGER REFERENCES products(id),
+    filename TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    uploaded_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS ix_lot_files_lot ON lot_files(lot);
+CREATE TABLE IF NOT EXISTS pending_counts(      -- large stocktake losses by staff, waiting for an admin
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    location_id INTEGER NOT NULL REFERENCES locations(id),
+    lot TEXT NOT NULL DEFAULT '',
+    system_qty REAL NOT NULL,
+    counted REAL NOT NULL,
+    delta REAL NOT NULL,
+    value REAL,
+    reference TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    decided_by TEXT,
+    decided_at TEXT,
+    movement_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
 CREATE INDEX IF NOT EXISTS ix_po_lines_product ON po_lines(product_id);
 """
 
 app = Flask(__name__, static_folder=os.path.join(BASE, "static"), static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024     # certificates are sent as base64 inside JSON (10 MB file limit)
 
 
 # ---------------------------------------------------------------- database
@@ -230,7 +290,10 @@ def init_db():
                                ("products", "material_id", "ALTER TABLE products ADD COLUMN material_id INTEGER REFERENCES products(id)"),
                                ("products", "material_per_1000", "ALTER TABLE products ADD COLUMN material_per_1000 REAL"),
                                ("products", "kg_per_1000", "ALTER TABLE products ADD COLUMN kg_per_1000 REAL"),
-                               ("movements", "po_line_id", "ALTER TABLE movements ADD COLUMN po_line_id INTEGER REFERENCES po_lines(id)")):
+                               ("movements", "po_line_id", "ALTER TABLE movements ADD COLUMN po_line_id INTEGER REFERENCES po_lines(id)"),
+                               ("movements", "unit_cost", "ALTER TABLE movements ADD COLUMN unit_cost REAL"),
+                               ("movements", "customer_id", "ALTER TABLE movements ADD COLUMN customer_id INTEGER REFERENCES customers(id)"),
+                               ("products", "supplier_id", "ALTER TABLE products ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id)")):
         if column not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
             db.execute(ddl)
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_products_barcode ON products(barcode) WHERE barcode IS NOT NULL")
@@ -239,11 +302,12 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS ix_mov_kind_created ON movements(kind, created_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mov_product_created ON movements(product_id, created_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mov_product_lot ON movements(product_id, location_id, lot)",
-                "CREATE INDEX IF NOT EXISTS ix_mov_po_line ON movements(po_line_id) WHERE po_line_id IS NOT NULL"):
+                "CREATE INDEX IF NOT EXISTS ix_mov_po_line ON movements(po_line_id) WHERE po_line_id IS NOT NULL",
+                "CREATE INDEX IF NOT EXISTS ix_mov_customer ON movements(customer_id) WHERE customer_id IS NOT NULL",
+                "CREATE INDEX IF NOT EXISTS ix_mov_lot ON movements(lot) WHERE lot != ''"):
         db.execute(ddl)
     # stocktakes recorded before the counts table existed: rebuild them from the adjustment notes
     if not db.execute("SELECT 1 FROM settings WHERE key='counts_backfilled'").fetchone():
-        import re
         for m in db.execute("SELECT * FROM movements WHERE kind='ADJUST' AND reversal_of IS NULL AND note LIKE '%Stocktake: counted%'").fetchall():
             hit = re.search(r"Stocktake: counted (-?[\d.e+]+), system had (-?[\d.e+]+)", m["note"])
             if hit:
@@ -251,6 +315,11 @@ def init_db():
                            (m["product_id"], m["location_id"], m["lot"] or "", float(hit[2]), float(hit[1]), m["id"], m["operator"], m["created_at"]))
         db.execute("INSERT INTO settings(key, value) VALUES ('counts_backfilled', '1')")
     db.execute("DELETE FROM requests WHERE created_at < datetime('now', '-30 days')")
+    # cost history starts with today's costs, dated when each product was created (= how stock was valued before)
+    if not db.execute("SELECT 1 FROM settings WHERE key='cost_history_seeded'").fetchone():
+        db.execute("""INSERT INTO cost_history(product_id, cost, source, created_at)
+                      SELECT id, unit_cost, 'start', created_at FROM products WHERE unit_cost IS NOT NULL""")
+        db.execute("INSERT INTO settings(key, value) VALUES ('cost_history_seeded', '1')")
     db.execute("PRAGMA optimize=0x10002")       # refresh query planner statistics
     if db.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0:
         db.execute("INSERT INTO locations(name) VALUES ('Main warehouse')")
@@ -275,7 +344,7 @@ def num(value, field, minimum=None, required=True, places=3):
             raise ApiError(f"{field}: fusha është e detyrueshme")
         return None
     try:
-        v = round(float(str(value).replace(",", ".")) if isinstance(value, str) and value.count(",") == 1 and "." not in value else float(value), places)
+        v = round(float(parse_number(value) if isinstance(value, str) else value), places)
     except (TypeError, ValueError, OverflowError):
         raise ApiError(f"{field} duhet të jetë numër")
     if not math.isfinite(v):  # "inf" / "nan" would poison the ledger: every later sum is inf or NaN
@@ -283,6 +352,23 @@ def num(value, field, minimum=None, required=True, places=3):
     if minimum is not None and v < minimum:
         raise ApiError(f"{field} duhet të jetë së paku {minimum:g}")
     return v
+
+
+def parse_number(s):
+    """Accepts 12.5, 12,5, 1.234,5 (Albanian / German), 1,234.5 (English) and 1 234,5. One separator only:
+    a comma is decimal; a dot is decimal unless it is followed by exactly three digits more than once (1.234.567)."""
+    s = s.strip().replace(" ", "").replace("\u00a0", "").replace("'", "")
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            return s.replace(".", "").replace(",", ".")      # 1.234,5
+        return s.replace(",", "")                               # 1,234.5
+    if s.count(",") == 1:
+        return s.replace(",", ".")
+    if s.count(".") > 1 and re.fullmatch(r"-?\d{1,3}(\.\d{3})+", s):
+        return s.replace(".", "")                               # 1.234.567
+    if s.count(",") > 1 and re.fullmatch(r"-?\d{1,3}(,\d{3})+", s):
+        return s.replace(",", "")
+    return s
 
 
 def text(payload, key, required=False, default=""):
@@ -324,6 +410,76 @@ def remember(db, key, status, body):
     return resp
 
 
+# ---------------------------------------------------------------- settings changed in the app (admin)
+SETTING_DEFAULTS = {
+    "blind_counts": "0",        # stocktake dialog hides the system quantity from staff
+    "approval_value": "100",    # staff stocktake losses worth this many € or more wait for an admin (0 = off)
+    "approval_pct": "10",       # ... or that remove this % of the counted lot / location or more (0 = off)
+    "daily_alerts": "1",        # email / Telegram: newly low or out of stock, late orders, large losses, stale backup
+    "weekly_report": "1",       # Monday summary
+    "alert_hour": "7",          # send after this hour (server local time)
+    "error_alerts": "1",        # alert on unexpected server errors
+}
+
+
+def get_setting(db, key):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else SETTING_DEFAULTS.get(key)
+
+
+def set_setting(db, key, value):
+    db.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+
+# ---------------------------------------------------------------- change log
+def audit(db, entity, entity_id, action, label="", **details):
+    user = g.user["username"] if g and "user" in g and g.user else "system"
+    db.execute("INSERT INTO audit(username, entity, entity_id, label, action, details) VALUES (?,?,?,?,?,?)",
+               (user, entity, entity_id, label, action, json.dumps(details, ensure_ascii=False, default=str)))
+
+
+def diff(before, after, fields):
+    """{field: [old, new]} for the fields that changed."""
+    out = {}
+    for f in fields:
+        a, b = (before or {}).get(f), (after or {}).get(f)
+        if a != b and not (a in (None, "") and b in (None, "")):
+            out[f] = [a, b]
+    return out
+
+
+# ---------------------------------------------------------------- cost of goods received
+def record_cost(db, pid, cost, source):
+    db.execute("UPDATE products SET unit_cost=? WHERE id=?", (cost, pid))
+    db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?,?)", (pid, cost, source))
+
+
+def receipt_cost(db, pid, qty, cost, source):
+    """Moving weighted average: a receipt at a known price re-averages the product's cost with the stock on hand.
+    Returns the cost stored on the receipt (the price paid, else the current cost)."""
+    p = db.execute("SELECT unit_cost FROM products WHERE id=?", (pid,)).fetchone()
+    if cost is None:
+        return p["unit_cost"]
+    on_hand = max(db.execute("SELECT COALESCE(SUM(qty),0) FROM movements WHERE product_id=?", (pid,)).fetchone()[0], 0)
+    old = p["unit_cost"]
+    new = cost if old is None or on_hand <= 0 else (on_hand * old + qty * cost) / (on_hand + qty)
+    new = round(new, 6)
+    if old is None or abs(new - old) > 1e-9:
+        record_cost(db, pid, new, source)
+    return cost
+
+
+def customer_id(db, name):
+    """Find the customer by name, or add it (staff type new customers straight into the issue)."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    if len(name) > 120:
+        raise ApiError("Emri i klientit është shumë i gjatë")
+    row = db.execute("SELECT id FROM customers WHERE name=?", (name,)).fetchone()
+    return row["id"] if row else db.execute("INSERT INTO customers(name) VALUES (?)", (name,)).lastrowid
+
+
 # ---------------------------------------------------------------- stock logic
 def balance(db, product_id, location_id, lot=""):
     q = "SELECT COALESCE(SUM(qty),0) FROM movements WHERE product_id=? AND location_id=?"
@@ -334,6 +490,19 @@ def balance(db, product_id, location_id, lot=""):
     return round(db.execute(q, args).fetchone()[0], 3)
 
 
+def loss_value(db, pid, delta):
+    cost = db.execute("SELECT unit_cost FROM products WHERE id=?", (pid,)).fetchone()["unit_cost"]
+    return round(-delta * cost, 2) if cost is not None else None
+
+
+def needs_approval(db, pid, have, delta):
+    """A staff count that removes a lot of stock waits for an admin (thresholds in Settings)."""
+    limit_v, limit_p = float(get_setting(db, "approval_value") or 0), float(get_setting(db, "approval_pct") or 0)
+    value = loss_value(db, pid, delta)
+    pct = -delta / have * 100 if have > 0 else 100
+    return (limit_v > 0 and value is not None and value >= limit_v) or (limit_p > 0 and pct >= limit_p)
+
+
 def available(db, product_id, location_id, lot=""):
     """What can be taken out: the lot balance, but never more than the location holds in total
     (an issue booked without a lot draws the location down while the lot balances stay as they were)."""
@@ -341,11 +510,13 @@ def available(db, product_id, location_id, lot=""):
     return min(have, balance(db, product_id, location_id, lot)) if lot else have
 
 
-def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None):
+def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None,
+                    unit_cost=None, customer=None, po_line_id=None):
     cur = db.execute(
-        """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id),
+        """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id,
+                                 unit_cost, customer_id, po_line_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id, unit_cost, customer, po_line_id),
     )
     return cur.lastrowid
 
@@ -488,6 +659,29 @@ def product_fields(payload, current_unit=None):
     }
 
 
+PRODUCT_AUDIT = ("sku", "name", "category", "spec", "unit", "min_stock", "unit_cost", "prodata_code", "barcode", "kg_per_1000", "active", "supplier_id", "material_id", "material_per_1000")
+
+
+def set_supplier(db, pid, payload):
+    """Main supplier of a product (its real lead time drives the reorder advice). Only when the field is sent:
+    supplier_id from the page, or a supplier name in the CSV column `supplier`."""
+    if "supplier_id" in payload:
+        sid = payload.get("supplier_id")
+        if sid in (None, "", 0, "0"):
+            sid = None
+        elif not db.execute("SELECT 1 FROM suppliers WHERE id=?", (sid,)).fetchone():
+            raise ApiError("Furnitori nuk u gjet")
+    elif "supplier" in payload:
+        name = text(payload, "supplier")
+        row = db.execute("SELECT id FROM suppliers WHERE name=?", (name,)).fetchone() if name else None
+        if name and not row:
+            raise ApiError(f"Furnitori '{name}' nuk ekziston. Shtojeni te Furnitorët.")
+        sid = row["id"] if row else None
+    else:
+        return
+    db.execute("UPDATE products SET supplier_id=? WHERE id=?", (sid, pid))
+
+
 def set_material(db, pid, payload):
     """Link a product to the raw material it is made from (by SKU), with the amount used per 1,000 units.
     Only touches the link when the payload has the material_sku field, so older clients and CSVs keep it."""
@@ -527,6 +721,10 @@ def create_product():
             f,
         )
         set_material(db, cur.lastrowid, payload)
+        set_supplier(db, cur.lastrowid, payload)
+        if f["unit_cost"] is not None:
+            db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?, 'manual')", (cur.lastrowid, f["unit_cost"]))
+        audit(db, "product", cur.lastrowid, "create", f["sku"])
         db.execute("COMMIT")
     except sqlite3.IntegrityError as e:
         db.execute("ROLLBACK")
@@ -549,6 +747,14 @@ def update_product(pid):
     f["active"] = 1 if payload.get("active", True) else 0
     db.execute("BEGIN IMMEDIATE")
     try:
+        before = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        if before and before["active"] and not f["active"] and payload.get("confirm_with_stock") is not True:
+            on_hand = round(db.execute("SELECT COALESCE(SUM(qty),0) FROM movements WHERE product_id=?", (pid,)).fetchone()[0], 3)
+            if abs(on_hand) > 0.0005:   # an inactive product drops out of the stock list and the stock value
+                err = ApiError(f"'{before['sku']}' ka ende {on_hand:g} në stok. Joaktiv do të thotë që ky stok nuk shfaqet më "
+                               "në listë dhe në vlerën e stokut.", 409)
+                err.extra = {"stock": on_hand}
+                raise err
         cur = db.execute(
             """UPDATE products SET sku=:sku,name=:name,category=:category,spec=:spec,unit=:unit,
                min_stock=:min_stock,unit_cost=:unit_cost,prodata_code=:prodata_code,barcode=:barcode,active=:active,
@@ -558,6 +764,13 @@ def update_product(pid):
         if cur.rowcount == 0:
             raise ApiError("Artikulli nuk u gjet", 404)
         set_material(db, pid, payload)
+        set_supplier(db, pid, payload)
+        after = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        if before["unit_cost"] != after["unit_cost"] and after["unit_cost"] is not None:
+            db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?, 'manual')", (pid, after["unit_cost"]))
+        changes = diff(dict(before), dict(after), PRODUCT_AUDIT)
+        if changes:
+            audit(db, "product", pid, "update", after["sku"], **changes)
         db.execute("COMMIT")
     except sqlite3.IntegrityError as e:
         db.execute("ROLLBACK")
@@ -593,8 +806,12 @@ def delete_product(pid):
             err.extra = {"movements": moves}
             raise err
         db.execute("DELETE FROM counts WHERE product_id=?", (pid,))
+        db.execute("DELETE FROM pending_counts WHERE product_id=?", (pid,))
         db.execute("DELETE FROM movements WHERE product_id=?", (pid,))
+        db.execute("DELETE FROM cost_history WHERE product_id=?", (pid,))
+        db.execute("UPDATE lot_files SET product_id=NULL WHERE product_id=?", (pid,))
         db.execute("DELETE FROM products WHERE id=?", (pid,))
+        audit(db, "product", pid, "delete", p["sku"], name=p["name"], movements_deleted=moves)
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
@@ -608,7 +825,20 @@ def lookup():
     code = request.args.get("code", "").strip()
     if not code:
         raise ApiError("Kodi është i detyrueshëm")
-    p = get_db().execute(
+    db = get_db()
+    if code.startswith("VX1|"):            # labels printed by this app: VX1|L|<sku>|<lot>  and  VX1|P|<location>
+        parts = code.split("|", 3)
+        if len(parts) >= 3 and parts[1] == "P":
+            loc = db.execute("SELECT id, name FROM locations WHERE name=? AND active=1", ("|".join(parts[2:]),)).fetchone()
+            if not loc:
+                raise ApiError("Lokacioni i etiketës nuk u gjet ose është joaktiv", 404)
+            return jsonify(location_id=loc["id"], location=loc["name"])
+        if len(parts) == 4 and parts[1] == "L":
+            p = db.execute("SELECT id, sku, name, unit FROM products WHERE active=1 AND sku=?", (parts[2],)).fetchone()
+            if not p:
+                raise ApiError(f"Asnjë artikull aktiv me shifrën '{parts[2]}'", 404)
+            return jsonify({**dict(p), "lot": parts[3]})
+    p = db.execute(
         """SELECT id, sku, name, unit FROM products
            WHERE active=1 AND (barcode=? OR lower(sku)=lower(?) OR lower(prodata_code)=lower(?))
            ORDER BY (barcode=?) DESC LIMIT 1""",
@@ -634,6 +864,7 @@ def create_location():
         cur = db.execute("INSERT INTO locations(name) VALUES (?)", (name,))
     except sqlite3.IntegrityError:
         raise ApiError(f"Lokacioni '{name}' ekziston", 409)
+    audit(db, "location", cur.lastrowid, "create", name)
     return jsonify(id=cur.lastrowid), 201
 
 
@@ -647,12 +878,16 @@ def update_location(lid):
         on_hand = db.execute("SELECT COALESCE(SUM(qty),0) FROM movements WHERE location_id=?", (lid,)).fetchone()[0]
         if abs(on_hand) > 0.0005:
             raise ApiError("Lokacioni ka ende stok - transferojeni para se ta çaktivizoni")
+    before = db.execute("SELECT * FROM locations WHERE id=?", (lid,)).fetchone()
     try:
         cur = db.execute("UPDATE locations SET name=?, active=? WHERE id=?", (name, active, lid))
     except sqlite3.IntegrityError:
         raise ApiError(f"Lokacioni '{name}' ekziston", 409)
     if cur.rowcount == 0:
         raise ApiError("Lokacioni nuk u gjet", 404)
+    changes = diff(dict(before), {"name": name, "active": active}, ("name", "active"))
+    if changes:
+        audit(db, "location", lid, "update", name, **changes)
     return jsonify(ok=True)
 
 
@@ -667,10 +902,11 @@ def stock_detail():
     db = get_db()
     pid = request.args.get("product_id", type=int)
     rows = db.execute(
-        """SELECT l.name AS location, m.lot, ROUND(SUM(m.qty),3) AS qty
+        """SELECT l.name AS location, m.location_id, m.lot, ROUND(SUM(m.qty),3) AS qty,
+                  MIN(CASE WHEN m.qty > 0 THEN m.created_at END) AS first_in
            FROM movements m JOIN locations l ON l.id=m.location_id
            WHERE m.product_id=? GROUP BY m.location_id, m.lot
-           HAVING ABS(SUM(m.qty)) > 0.0005 ORDER BY l.name, m.lot""",
+           HAVING ABS(SUM(m.qty)) > 0.0005 ORDER BY l.name, first_in, m.lot""",
         (pid,),
     ).fetchall()
     return jsonify([dict(r) for r in rows])
@@ -713,22 +949,28 @@ def dashboard():
 MOVEMENT_SELECT = """SELECT m.id, m.created_at, m.kind, m.qty, m.lot, m.reference, m.note, m.operator,
        m.transfer_id, m.prodata_synced, m.product_id, m.reversal_of,
        EXISTS(SELECT 1 FROM movements r WHERE r.reversal_of = m.id) AS reversed,
+       m.unit_cost, m.customer_id, c.name AS customer, m.po_line_id,
        p.sku, p.name AS product, p.unit, l.name AS location
-       FROM movements m JOIN products p ON p.id=m.product_id JOIN locations l ON l.id=m.location_id"""
+       FROM movements m JOIN products p ON p.id=m.product_id JOIN locations l ON l.id=m.location_id
+       LEFT JOIN customers c ON c.id=m.customer_id"""
 
 
 def query_movements(db, limit):
     q, kind, pid = request.args.get("q", "").strip(), request.args.get("kind", "").strip(), request.args.get("product_id", type=int)
     where, args = [], []
     if q:
-        where.append("(p.sku LIKE ? OR p.name LIKE ? OR m.reference LIKE ? OR m.lot LIKE ? OR l.name LIKE ?)")
-        args += [f"%{q}%"] * 5
+        where.append("(p.sku LIKE ? OR p.name LIKE ? OR m.reference LIKE ? OR m.lot LIKE ? OR l.name LIKE ? OR c.name LIKE ?)")
+        args += [f"%{q}%"] * 6
     if kind:
         where.append("m.kind=?")
         args.append(kind)
     if pid:
         where.append("m.product_id=?")
         args.append(pid)
+    cid = request.args.get("customer_id", type=int)
+    if cid:
+        where.append("m.customer_id=?")
+        args.append(cid)
     sql = MOVEMENT_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY m.id DESC LIMIT ?"
     return db.execute(sql, args + [limit]).fetchall()
 
@@ -765,7 +1007,8 @@ def post_movement():
         if kind == "IN":
             qty = num(d.get("qty"), "Sasia", 0.001)
             check_whole(db, pid, qty)
-            insert_movement(db, pid, lid, "IN", qty, lot, reference, note, operator)
+            cost = receipt_cost(db, pid, qty, num(d.get("unit_cost"), "Çmimi për njësi", 0, required=False, places=6), "receipt")
+            insert_movement(db, pid, lid, "IN", qty, lot, reference, note, operator, unit_cost=cost)
 
         elif kind == "OUT":
             qty = num(d.get("qty"), "Sasia", 0.001)
@@ -773,7 +1016,7 @@ def post_movement():
             have = available(db, pid, lid, lot)
             if qty > have + 1e-9:
                 raise ApiError(f"Stok i pamjaftueshëm{' në lotin ' + lot if lot else ''}: {have:g} në dispozicion, {qty:g} të kërkuara")
-            insert_movement(db, pid, lid, "OUT", -qty, lot, reference, note, operator)
+            insert_movement(db, pid, lid, "OUT", -qty, lot, reference, note, operator, customer=customer_id(db, text(d, "customer")))
 
         elif kind == "TRANSFER":
             qty = num(d.get("qty"), "Sasia", 0.001)
@@ -795,6 +1038,14 @@ def post_movement():
             have = balance(db, pid, lid, lot)
             delta = round(counted - have, 3)
             mid = None
+            if delta <= -0.0005 and g.user["role"] != "admin" and needs_approval(db, pid, have, delta):
+                db.execute("""INSERT INTO pending_counts(product_id, location_id, lot, system_qty, counted, delta, value, reference, note, operator)
+                              VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                           (pid, lid, lot or "", have, counted, delta, loss_value(db, pid, delta), reference, note, operator))
+                resp = remember(db, key, 202, {"ok": True, "changed": False, "pending": True,
+                                               "message": "Diferenca është e madhe - numërimi u dërgua për miratim te administratori"})
+                db.execute("COMMIT")
+                return resp
             if abs(delta) >= 0.0005:
                 mid = insert_movement(db, pid, lid, "ADJUST", delta, lot, reference,
                                       (note + " | " if note else "") + f"Stocktake: counted {counted:g}, system had {have:g}", operator)
@@ -835,10 +1086,11 @@ def reverse_movement(mid):
         for r in legs:
             note = f"Reversal of #{r['id']}" + (f": {reason}" if reason else "")
             cur = db.execute(
-                """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, reversal_of, po_line_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, reversal_of, po_line_id,
+                                         unit_cost, customer_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (r["product_id"], r["location_id"], REVERSE_KIND[r["kind"]], -r["qty"], r["lot"], r["reference"], note,
-                 g.user["username"], r["id"], r["po_line_id"]),
+                 g.user["username"], r["id"], r["po_line_id"], r["unit_cost"], r["customer_id"]),
             )
             new_ids.append(cur.lastrowid)
         for r in legs:  # taking stock back out must not push the location or the lot below zero
@@ -900,9 +1152,10 @@ def export_stock():
 @app.get("/api/export/movements.csv")
 def export_movements():
     rows = [[r["created_at"], KIND_SQ.get(r["kind"], r["kind"]), r["sku"], r["product"], r["location"], r["qty"], UNIT_SQ.get(r["unit"], r["unit"]),
-             r["lot"], r["reference"], r["note"], r["operator"]]
+             r["lot"], r["reference"], r["customer"] or "", r["unit_cost"] if r["unit_cost"] is not None else "", r["note"], r["operator"]]
             for r in query_movements(get_db(), 100000)]
-    return csv_response("movements.csv", ["Data", "Lloji", "Shifra", "Artikulli", "Lokacioni", "Sasia", "Njësia", "Loti", "Referenca", "Shënimi", "Përdoruesi"], rows)
+    return csv_response("movements.csv", ["Data", "Lloji", "Shifra", "Artikulli", "Lokacioni", "Sasia", "Njësia", "Loti", "Referenca",
+                                          "Klienti", "Kostoja për njësi", "Shënimi", "Përdoruesi"], rows)
 
 
 def insights_params():
@@ -920,7 +1173,7 @@ def insights_params():
 def get_insights():
     db = get_db()
     lead, window = insights_params()
-    return jsonify(insights.compute(db, stock_summary(db), lead_days=lead, window=window))
+    return jsonify(insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db)))
 
 
 @app.get("/api/insights/value")
@@ -999,12 +1252,12 @@ def analytics_stocktake():
 def export_insights():
     db = get_db()
     lead, window = insights_params()
-    data = insights.compute(db, stock_summary(db), lead_days=lead, window=window)
+    data = insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db))
     label = {"order_now": "Porosit tani", "watch": "Porosit së shpejti", "ok": "Mjafton", "no_demand": "Pa kërkesë"}
-    rows = [[i["sku"], i["name"], UNIT_SQ.get(i["unit"], i["unit"]), label[i["status"]], i["on_hand"], i["avg_daily"], i["cover_days"],
+    rows = [[i["sku"], i["name"], UNIT_SQ.get(i["unit"], i["unit"]), label[i["status"]], i["on_hand"], i["on_order"], i["lead_days"], i["avg_daily"], i["cover_days"],
              i["stockout_date"], i["reorder_point"], i["safety_stock"], i["order_qty"], i["forecast_30d"],
              i["trend_pct"], (i["abc"] or "") + (i["xyz"] or ""), i["history_days"]] for i in data["items"]]
-    return csv_response("insights.csv", ["Shifra", "Emërtimi", "Njësia", "Këshilla", "Në stok", "Dalje mesatare në ditë", "Ditë stoku të mbetura",
+    return csv_response("insights.csv", ["Shifra", "Emërtimi", "Njësia", "Këshilla", "Në stok", "Në porosi", "Koha e furnizimit (ditë)", "Dalje mesatare në ditë", "Ditë stoku të mbetura",
                                          "Mbarimi i pritur", "Pika e riporositjes", "Stoku i sigurisë", "Porosia e sugjeruar",
                                          "Parashikimi 30 ditët e ardhshme", "Trendi % (4 javët e fundit)", "Klasa (ABC/XYZ)",
                                          "Ditë historiku"], rows)
@@ -1049,13 +1302,20 @@ def import_products():
                     f["kg_per_1000"] = old["kg_per_1000"]
                 exists = old
                 if exists:
+                    old_cost = db.execute("SELECT id, unit_cost FROM products WHERE sku=?", (f["sku"],)).fetchone()
                     db.execute("""UPDATE products SET name=:name,category=:category,spec=:spec,unit=:unit,min_stock=:min_stock,
                                   unit_cost=:unit_cost,prodata_code=:prodata_code,barcode=:barcode,kg_per_1000=:kg_per_1000 WHERE sku=:sku""", f)
+                    if f["unit_cost"] is not None and f["unit_cost"] != old_cost["unit_cost"]:
+                        db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?, 'import')", (old_cost["id"], f["unit_cost"]))
                     updated += 1
                 else:
-                    db.execute("""INSERT INTO products(sku,name,category,spec,unit,min_stock,unit_cost,prodata_code,barcode,kg_per_1000)
-                                  VALUES (:sku,:name,:category,:spec,:unit,:min_stock,:unit_cost,:prodata_code,:barcode,:kg_per_1000)""", f)
+                    new_id = db.execute("""INSERT INTO products(sku,name,category,spec,unit,min_stock,unit_cost,prodata_code,barcode,kg_per_1000)
+                                  VALUES (:sku,:name,:category,:spec,:unit,:min_stock,:unit_cost,:prodata_code,:barcode,:kg_per_1000)""", f).lastrowid
+                    if f["unit_cost"] is not None:
+                        db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?, 'import')", (new_id, f["unit_cost"]))
                     created += 1
+                if "supplier" in reader.fieldnames:
+                    set_supplier(db, db.execute("SELECT id FROM products WHERE sku=?", (f["sku"],)).fetchone()["id"], row)
             except ApiError as e:
                 errors.append(f"Rreshti {i}: {e.message}")
             except sqlite3.IntegrityError as e:
@@ -1067,12 +1327,14 @@ def import_products():
                     set_material(db, pid, row)
                 except ApiError as e:
                     errors.append(f"Rreshti {i}: {e.message}")
+        if not errors:
+            audit(db, "import", None, "products", "CSV", created=created, updated=updated)
         db.execute("COMMIT" if not errors else "ROLLBACK")
     except Exception:
         db.execute("ROLLBACK")
         raise
     if errors:
-        return jsonify(error="Nothing was imported. " + " | ".join(errors[:5])), 400
+        return jsonify(error="Asgjë nuk u importua. " + " | ".join(errors[:5])), 400
     return jsonify(created=created, updated=updated)
 
 
@@ -1102,7 +1364,9 @@ def import_opening_stock():
                 check_whole(db, p["id"], qty, "qty")
                 loc = db.execute("SELECT id FROM locations WHERE name=?", (loc_name,)).fetchone()
                 loc_id = loc["id"] if loc else db.execute("INSERT INTO locations(name) VALUES (?)", (loc_name,)).lastrowid
-                mid = insert_movement(db, p["id"], loc_id, "IN", qty, (row.get("lot") or "").strip(), "OPENING", "Stoku fillestar", operator)
+                cost = receipt_cost(db, p["id"], qty, num(row.get("unit_cost"), "unit_cost", 0, required=False, places=6), "opening")
+                mid = insert_movement(db, p["id"], loc_id, "IN", qty, (row.get("lot") or "").strip(), "OPENING", "Stoku fillestar", operator,
+                                      unit_cost=cost)
                 when = (row.get("date") or "").strip()
                 if when:
                     try:
@@ -1115,6 +1379,8 @@ def import_opening_stock():
                 count += 1
             except ApiError as e:
                 errors.append(f"Rreshti {i}: {e.message}")
+        if not errors:
+            audit(db, "import", None, "opening-stock", "CSV", rows=count)
         db.execute("COMMIT" if not errors else "ROLLBACK")
     except Exception:
         db.execute("ROLLBACK")
@@ -1131,14 +1397,9 @@ def supplier_fields(d):
             "email": text(d, "email"), "note": text(d, "note"), "lead_days": int(lead) if lead is not None else None}
 
 
-@app.get("/api/suppliers")
-def list_suppliers():
-    """Every supplier with its open orders and the lead time it really delivers in (order date to full receipt)."""
-    db = get_db()
-    rows = db.execute(
-        """SELECT s.*,
-             (SELECT COUNT(*) FROM purchase_orders po WHERE po.supplier_id=s.id AND po.status IN ('ordered','partial')) AS open_orders
-           FROM suppliers s ORDER BY s.name""").fetchall()
+def supplier_lead_times(db):
+    """{supplier_id: {days, source, avg, max, n}}: the real average delivery time (order date to full receipt) once a
+    supplier has delivered orders in full, else the lead time typed in for it. Used by the reorder advice."""
     actual = {}
     for r in db.execute(
             """SELECT po.supplier_id, julianday(MAX(date(m.created_at))) - julianday(po.order_date) AS days
@@ -1146,11 +1407,32 @@ def list_suppliers():
                WHERE po.status='received' AND po.order_date IS NOT NULL AND m.qty > 0 AND m.reversal_of IS NULL
                GROUP BY po.id"""):
         actual.setdefault(r["supplier_id"], []).append(max(r["days"], 0))
+    out = {}
+    for s_ in db.execute("SELECT id, lead_days FROM suppliers"):
+        ds = actual.get(s_["id"])
+        if ds:
+            avg = sum(ds) / len(ds)
+            out[s_["id"]] = {"days": max(1, math.ceil(avg)), "source": "actual", "avg": round(avg, 1), "max": round(max(ds)), "n": len(ds)}
+        elif s_["lead_days"]:
+            out[s_["id"]] = {"days": s_["lead_days"], "source": "supplier", "avg": None, "max": None, "n": 0}
+    return out
+
+
+@app.get("/api/suppliers")
+def list_suppliers():
+    """Every supplier with its open orders, its products and the lead time it really delivers in."""
+    db = get_db()
+    rows = db.execute(
+        """SELECT s.*,
+             (SELECT COUNT(*) FROM purchase_orders po WHERE po.supplier_id=s.id AND po.status IN ('ordered','partial')) AS open_orders,
+             (SELECT COUNT(*) FROM products p WHERE p.supplier_id=s.id AND p.active=1) AS products
+           FROM suppliers s ORDER BY s.name""").fetchall()
+    leads = supplier_lead_times(db)
     out = []
     for r in rows:
-        ds = actual.get(r["id"], [])
-        out.append({**dict(r), "actual_lead_days": round(sum(ds) / len(ds), 1) if ds else None,
-                    "actual_lead_max": round(max(ds)) if ds else None, "deliveries": len(ds)})
+        lt = leads.get(r["id"]) or {}
+        out.append({**dict(r), "actual_lead_days": lt.get("avg"), "actual_lead_max": lt.get("max"), "deliveries": lt.get("n", 0),
+                    "lead_used": lt.get("days")})
     return jsonify(out)
 
 
@@ -1161,6 +1443,7 @@ def create_supplier():
         cur = get_db().execute("INSERT INTO suppliers(name, contact, phone, email, note, lead_days) VALUES (:name,:contact,:phone,:email,:note,:lead_days)", f)
     except sqlite3.IntegrityError:
         raise ApiError(f"Furnitori '{f['name']}' ekziston", 409)
+    audit(get_db(), "supplier", cur.lastrowid, "create", f["name"])
     return jsonify(id=cur.lastrowid), 201
 
 
@@ -1168,6 +1451,7 @@ def create_supplier():
 def update_supplier(sid):
     d = request.get_json(force=True) or {}
     f = {**supplier_fields(d), "id": sid, "active": 1 if d.get("active", True) else 0}
+    before = get_db().execute("SELECT * FROM suppliers WHERE id=?", (sid,)).fetchone()
     try:
         cur = get_db().execute("""UPDATE suppliers SET name=:name, contact=:contact, phone=:phone, email=:email, note=:note,
                                   lead_days=:lead_days, active=:active WHERE id=:id""", f)
@@ -1175,6 +1459,9 @@ def update_supplier(sid):
         raise ApiError(f"Furnitori '{f['name']}' ekziston", 409)
     if cur.rowcount == 0:
         raise ApiError("Furnitori nuk u gjet", 404)
+    changes = diff(dict(before), f, ("name", "contact", "phone", "email", "note", "lead_days", "active"))
+    if changes:
+        audit(get_db(), "supplier", sid, "update", f["name"], **changes)
     return jsonify(ok=True)
 
 
@@ -1297,6 +1584,7 @@ def create_purchase_order():
                          (number, sup["id"], "ordered" if send else "draft", date.today().isoformat() if send else None,
                           po_dates(d), text(d, "note"), g.user["username"]))
         db.executemany("INSERT INTO po_lines(po_id, product_id, qty, unit_cost) VALUES (?,?,?,?)", [(cur.lastrowid, *l) for l in lines])
+        audit(db, "purchase_order", cur.lastrowid, "create", number, supplier_id=sup["id"], lines=len(lines), sent=send)
         resp = remember(db, key, 201, {"id": cur.lastrowid, "number": number})
         db.execute("COMMIT")
     except Exception:
@@ -1327,6 +1615,7 @@ def update_purchase_order(po_id):
                    (sup["id"], po_dates(d), text(d, "note"), po_id))
         db.execute("DELETE FROM po_lines WHERE po_id=?", (po_id,))
         db.executemany("INSERT INTO po_lines(po_id, product_id, qty, unit_cost) VALUES (?,?,?,?)", [(po_id, *l) for l in lines])
+        audit(db, "purchase_order", po_id, "update", po["number"], lines=len(lines))
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
@@ -1341,7 +1630,7 @@ def set_purchase_order_status(po_id):
     new = text(request.get_json(force=True) or {}, "status")
     db.execute("BEGIN IMMEDIATE")
     try:
-        po = db.execute("SELECT status FROM purchase_orders WHERE id=?", (po_id,)).fetchone()
+        po = db.execute("SELECT status, number FROM purchase_orders WHERE id=?", (po_id,)).fetchone()
         if not po:
             raise ApiError("Porosia nuk u gjet", 404)
         cur = po["status"]
@@ -1354,6 +1643,7 @@ def set_purchase_order_status(po_id):
             db.execute("UPDATE purchase_orders SET status='cancelled' WHERE id=?", (po_id,))
         else:
             raise ApiError("Ky ndryshim i statusit nuk lejohet për këtë porosi")
+        audit(db, "purchase_order", po_id, "status", po["number"], status=[cur, new])
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
@@ -1400,8 +1690,9 @@ def receive_purchase_order(po_id):
             if qty == 0:
                 continue
             check_whole(db, p["id"], qty, f"Sasia ({p['sku']})")
-            mid = insert_movement(db, p["id"], lid, "IN", qty, text(l, "lot"), reference, text(d, "note"), g.user["username"])
-            db.execute("UPDATE movements SET po_line_id=? WHERE id=?", (line["id"], mid))
+            cost = receipt_cost(db, p["id"], qty, line["unit_cost"], f"PO {po['number']}")
+            insert_movement(db, p["id"], lid, "IN", qty, text(l, "lot"), reference, text(d, "note"), g.user["username"],
+                            unit_cost=cost, po_line_id=line["id"])
             booked += 1
         if not booked:
             raise ApiError("Shkruani sasinë e pranuar për së paku një artikull")
@@ -1420,13 +1711,16 @@ def receive_purchase_order(po_id):
 def list_backups():
     cfg = backup.settings(DB_PATH)
     return jsonify(backups=backup.listing(DB_PATH), every_hours=cfg["hours"], keep=cfg["keep"], folder=cfg["dir"],
-                   db_size=os.path.getsize(DB_PATH))
+                   db_size=os.path.getsize(DB_PATH), offsite_configured=backup.offsite_configured(),
+                   offsite=backup.offsite_status(DB_PATH))
 
 
 @app.post("/api/admin/backups")
 def make_backup():
     try:
-        return jsonify(backup.make(DB_PATH)), 201
+        b = backup.make(DB_PATH)
+        audit(get_db(), "backup", None, "create", b["name"], offsite=(b.get("offsite") or {}).get("ok"))
+        return jsonify(b), 201
     except (OSError, sqlite3.Error) as e:
         raise ApiError(f"Kopja rezervë dështoi: {e}", 500)
 
@@ -1455,6 +1749,414 @@ def download_fresh_backup():
     stamp = date.today().isoformat()
     return Response(data, mimetype="application/vnd.sqlite3",
                     headers={"Content-Disposition": f"attachment; filename=vinex-stock-{stamp}.db"})
+
+
+
+# ---------------------------------------------------------------- customers
+@app.get("/api/customers")
+def list_customers():
+    rows = get_db().execute(
+        """SELECT c.id, c.name, c.active, COUNT(m.id) AS issues, MAX(m.created_at) AS last
+           FROM customers c LEFT JOIN movements m ON m.customer_id=c.id AND m.kind='OUT'
+           GROUP BY c.id ORDER BY c.name""").fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.put("/api/customers/<int:cid>")
+def update_customer(cid):
+    """Admin only. Rename or deactivate (inactive customers are not suggested any more)."""
+    d = request.get_json(force=True) or {}
+    db = get_db()
+    before = db.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+    if not before:
+        raise ApiError("Klienti nuk u gjet", 404)
+    name, active = text(d, "name", required=True), 1 if d.get("active", True) else 0
+    try:
+        db.execute("UPDATE customers SET name=?, active=? WHERE id=?", (name, active, cid))
+    except sqlite3.IntegrityError:
+        raise ApiError(f"Klienti '{name}' ekziston", 409)
+    audit(db, "customer", cid, "update", name, **diff(dict(before), {"name": name, "active": active}, ("name", "active")))
+    return jsonify(ok=True)
+
+
+@app.get("/api/analytics/customers")
+@cached
+def analytics_customers():
+    return jsonify(analytics.customers(get_db(), analytics_filter()))
+
+
+# ---------------------------------------------------------------- stocktake: approvals and the count plan
+@app.get("/api/stocktake/pending")
+def pending_counts():
+    status = request.args.get("status", "pending")
+    rows = get_db().execute(
+        """SELECT pc.*, p.sku, p.name, p.unit, l.name AS location FROM pending_counts pc
+           JOIN products p ON p.id=pc.product_id JOIN locations l ON l.id=pc.location_id
+           WHERE pc.status=? ORDER BY pc.id DESC LIMIT 200""", (status,)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.post("/api/stocktake/pending/<int:cid>/<any(approve, reject):action>")
+def decide_count(cid, action):
+    """Admin only. Approve books the difference found at count time; reject drops it (count again)."""
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        c = db.execute("SELECT * FROM pending_counts WHERE id=?", (cid,)).fetchone()
+        if not c:
+            raise ApiError("Numërimi nuk u gjet", 404)
+        if c["status"] != "pending":
+            raise ApiError("Ky numërim është vendosur tashmë")
+        mid = None
+        if action == "approve":
+            now_loc, now_lot = balance(db, c["product_id"], c["location_id"]), balance(db, c["product_id"], c["location_id"], c["lot"])
+            if now_loc + c["delta"] < -1e-9 or (c["lot"] and now_lot + c["delta"] < -1e-9):
+                raise ApiError("Stoku ka ndryshuar që nga numërimi dhe korrigjimi do ta çonte nën zero. Refuzojeni dhe numëroni përsëri.")
+            note = (c["note"] + " | " if c["note"] else "") + \
+                f"Stocktake: counted {c['counted']:g}, system had {c['system_qty']:g} (approved by {g.user['username']})"
+            mid = insert_movement(db, c["product_id"], c["location_id"], "ADJUST", c["delta"], c["lot"], c["reference"], note, c["operator"])
+            db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (c["product_id"], c["location_id"], c["lot"], c["system_qty"], c["counted"], mid, c["operator"], c["created_at"]))
+        db.execute("UPDATE pending_counts SET status=?, decided_by=?, decided_at=datetime('now','localtime'), movement_id=? WHERE id=?",
+                   ("approved" if action == "approve" else "rejected", g.user["username"], mid, cid))
+        sku = db.execute("SELECT sku FROM products WHERE id=?", (c["product_id"],)).fetchone()["sku"]
+        audit(db, "stocktake", cid, action, sku, delta=c["delta"], value=c["value"], counted_by=c["operator"])
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True)
+
+
+COUNT_EVERY = {"A": 30, "B": 90, "C": 180, None: 365}   # cycle counting: valuable items more often
+
+
+@app.get("/api/stocktake/plan")
+def stocktake_plan():
+    """Which products are due for counting: A items every 30 days, B every 90, C every 180, the rest once a year."""
+    db = get_db()
+    stock = stock_summary(db)
+    classes = {i["id"]: i["abc"] for i in insights.compute(db, stock)["items"]}
+    last = {r["product_id"]: r["d"] for r in db.execute("SELECT product_id, MAX(date(created_at)) AS d FROM counts GROUP BY product_id")}
+    pending = {r["product_id"] for r in db.execute("SELECT product_id FROM pending_counts WHERE status='pending'")}
+    today = date.today()
+    out = []
+    for s_ in stock:
+        if s_["total"] <= 0 and s_["id"] not in last:
+            continue                                          # never counted and nothing on hand: nothing to count
+        cls = classes.get(s_["id"])
+        every = COUNT_EVERY.get(cls, 365)
+        seen = last.get(s_["id"])
+        due = (date.fromisoformat(seen) + timedelta(days=every)) if seen else today
+        out.append({"id": s_["id"], "sku": s_["sku"], "name": s_["name"], "unit": s_["unit"], "abc": cls, "every_days": every,
+                    "last_count": seen, "due": due.isoformat(), "overdue_days": (today - due).days, "on_hand": s_["total"],
+                    "locations": [l["location"] for l in s_["locations"]], "pending": s_["id"] in pending})
+    out.sort(key=lambda r: (-r["overdue_days"], r["sku"]))
+    return jsonify(items=out, due=sum(1 for r in out if r["overdue_days"] >= 0), every=COUNT_EVERY["A"] and
+                   {"A": COUNT_EVERY["A"], "B": COUNT_EVERY["B"], "C": COUNT_EVERY["C"], "other": COUNT_EVERY[None]})
+
+
+# ---------------------------------------------------------------- lot traceability and certificates
+FILE_TYPES = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
+MAX_FILE = 10 * 1024 * 1024
+
+
+@app.get("/api/trace")
+def trace_lot():
+    """Everything about a lot / heat number, across products: where it came from (supplier order, receipt),
+    where it went (customers, references), what is left where, and its certificates."""
+    lot = request.args.get("lot", "").strip()
+    if not lot:
+        raise ApiError("Shkruani lotin ose numrin e shkrirjes")
+    db = get_db()
+    moves = [dict(r) for r in db.execute(MOVEMENT_SELECT + " WHERE m.lot = ? COLLATE NOCASE ORDER BY m.id", (lot,))]
+    sources = {r["line_id"]: r for r in db.execute(
+        """SELECT pl.id AS line_id, po.number, po.id AS po_id, s.name AS supplier FROM po_lines pl
+           JOIN purchase_orders po ON po.id=pl.po_id JOIN suppliers s ON s.id=po.supplier_id
+           WHERE pl.id IN (SELECT po_line_id FROM movements WHERE lot = ? COLLATE NOCASE AND po_line_id IS NOT NULL)""", (lot,))}
+    products = {}
+    for m in moves:
+        p = products.setdefault(m["product_id"], {"id": m["product_id"], "sku": m["sku"], "name": m["product"], "unit": m["unit"],
+                                                  "received": 0, "issued": 0, "on_hand": {}, "customers": {}, "suppliers": set(), "first": m["created_at"]})
+        if m["kind"] == "IN":
+            p["received"] += m["qty"]
+            if m["po_line_id"] in sources:
+                src = sources[m["po_line_id"]]
+                p["suppliers"].add(f"{src['supplier']} ({src['number']})")
+        elif m["kind"] == "OUT":
+            p["issued"] -= m["qty"]
+            who = m["customer"] or m["reference"] or "—"
+            p["customers"][who] = p["customers"].get(who, 0) - m["qty"]
+        p["on_hand"][m["location"]] = p["on_hand"].get(m["location"], 0) + m["qty"]
+    out = []
+    for p in products.values():
+        p["received"], p["issued"] = round(p["received"], 3), round(p["issued"], 3)
+        p["on_hand"] = {k: round(v, 3) for k, v in p["on_hand"].items() if abs(v) > 0.0005}
+        p["customers"] = [{"name": k, "qty": round(v, 3)} for k, v in sorted(p["customers"].items(), key=lambda kv: -kv[1]) if abs(v) > 0.0005]
+        p["suppliers"] = sorted(p["suppliers"])
+        out.append(p)
+    files = [dict(r) for r in db.execute(
+        """SELECT f.id, f.lot, f.filename, f.mime, f.size, f.note, f.uploaded_by, f.created_at, p.sku FROM lot_files f
+           LEFT JOIN products p ON p.id=f.product_id WHERE f.lot = ? COLLATE NOCASE ORDER BY f.id""", (lot,))]
+    return jsonify(lot=lot, products=out, movements=moves, files=files)
+
+
+@app.post("/api/lots/files")
+def upload_lot_file():
+    """Staff and admin. Body: lot, product_id (optional), filename, mime, data (base64), note."""
+    import base64
+    d = request.get_json(force=True) or {}
+    lot, filename, mime = text(d, "lot", required=True), text(d, "filename", required=True)[:200], text(d, "mime").lower()
+    if mime not in FILE_TYPES:
+        raise ApiError("Lejohen vetëm PDF dhe fotografi (JPG, PNG, WebP)")
+    try:
+        data = base64.b64decode(str(d.get("data") or ""), validate=True)
+    except ValueError:
+        raise ApiError("Skedari nuk mund të lexohej")
+    if not data:
+        raise ApiError("Skedari është bosh")
+    if len(data) > MAX_FILE:
+        raise ApiError("Skedari është më i madh se 10 MB")
+    if mime == "application/pdf" and not data.startswith(b"%PDF"):
+        raise ApiError("Skedari nuk është PDF")
+    pid = d.get("product_id") or None
+    db = get_db()
+    if pid and not db.execute("SELECT 1 FROM products WHERE id=?", (pid,)).fetchone():
+        raise ApiError("Artikulli nuk u gjet", 404)
+    cur = db.execute("INSERT INTO lot_files(lot, product_id, filename, mime, size, data, note, uploaded_by) VALUES (?,?,?,?,?,?,?,?)",
+                     (lot, pid, filename, mime, len(data), data, text(d, "note"), g.user["username"]))
+    audit(db, "certificate", cur.lastrowid, "upload", lot, file=filename)
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.get("/api/lots/files/<int:fid>")
+def download_lot_file(fid):
+    f = get_db().execute("SELECT filename, mime, data FROM lot_files WHERE id=?", (fid,)).fetchone()
+    if not f:
+        raise ApiError("Skedari nuk u gjet", 404)
+    safe = re.sub(r'[^A-Za-z0-9._ -]', "_", f["filename"])
+    return Response(f["data"], mimetype=f["mime"], headers={"Content-Disposition": f'inline; filename="{safe}"',
+                                                             "Content-Security-Policy": "sandbox"})
+
+
+@app.delete("/api/lots/files/<int:fid>")
+def delete_lot_file(fid):
+    db = get_db()
+    f = db.execute("SELECT lot, filename FROM lot_files WHERE id=?", (fid,)).fetchone()
+    if not f:
+        raise ApiError("Skedari nuk u gjet", 404)
+    db.execute("DELETE FROM lot_files WHERE id=?", (fid,))
+    audit(db, "certificate", fid, "delete", f["lot"], file=f["filename"])
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- settings (admin) and the public part every user needs
+@app.get("/api/settings")
+def public_settings():
+    return jsonify(blind_counts=get_setting(get_db(), "blind_counts") == "1")
+
+
+@app.get("/api/admin/settings")
+def admin_settings():
+    db = get_db()
+    return jsonify(settings={k: get_setting(db, k) for k in SETTING_DEFAULTS}, channels=notify.channels(),
+                   sentry=bool(os.environ.get("SENTRY_DSN")), offsite=backup.offsite_configured(),
+                   prodata_pending=db.execute("SELECT COUNT(*) FROM movements WHERE prodata_synced=0").fetchone()[0])
+
+
+@app.put("/api/admin/settings")
+def update_settings():
+    d = request.get_json(force=True) or {}
+    db = get_db()
+    changes = {}
+    for k, v in d.items():
+        if k not in SETTING_DEFAULTS:
+            raise ApiError(f"Cilësim i panjohur: {k}")
+        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts"):
+            v = "1" if v in (True, 1, "1", "true") else "0"
+        elif k == "alert_hour":
+            v = str(int(num(v, "Ora", 0, places=0)))
+            if not 0 <= int(v) <= 23:
+                raise ApiError("Ora duhet të jetë 0 deri 23")
+        else:
+            v = f"{num(v, k, 0, places=2):g}"
+        old = get_setting(db, k)
+        if old != v:
+            set_setting(db, k, v)
+            changes[k] = [old, v]
+    if changes:
+        audit(db, "settings", None, "update", "", **changes)
+    return jsonify(ok=True)
+
+
+@app.get("/api/admin/audit")
+def list_audit():
+    db = get_db()
+    q, entity = request.args.get("q", "").strip(), request.args.get("entity", "").strip()
+    where, args = [], []
+    if q:
+        where.append("(label LIKE ? OR username LIKE ? OR details LIKE ?)")
+        args += [f"%{q}%"] * 3
+    if entity:
+        where.append("entity=?")
+        args.append(entity)
+    rows = db.execute("SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT 500", args)
+    return jsonify([{**dict(r), "details": json.loads(r["details"] or "{}")} for r in rows])
+
+
+# ---------------------------------------------------------------- alerts and the weekly report
+def _lines(items, fmt_):
+    return "\n".join(fmt_(i) for i in items)
+
+
+def daily_alerts(db):
+    """What became urgent since the last alert. None when there is nothing new."""
+    stock = stock_summary(db)
+    low = {s_["id"]: s_ for s_ in stock if s_["min_stock"] > 0 and s_["status"] != "ok"}
+    seen = set(json.loads(get_setting(db, "notify:low_set") or "[]"))
+    set_setting(db, "notify:low_set", json.dumps(sorted(low)))
+    new_low = [low[i] for i in sorted(low, key=lambda i: low[i]["sku"]) if i not in seen]
+    today = date.today().isoformat()
+    late = {r["id"]: r for r in db.execute(
+        """SELECT po.id, po.number, po.expected_date, s.name AS supplier FROM purchase_orders po JOIN suppliers s ON s.id=po.supplier_id
+           WHERE po.status IN ('ordered','partial') AND po.expected_date < ?""", (today,))}
+    seen_late = set(json.loads(get_setting(db, "notify:late_set") or "[]"))
+    set_setting(db, "notify:late_set", json.dumps(sorted(late)))
+    new_late = [late[i] for i in late if i not in seen_late]
+    losses = db.execute(
+        """SELECT p.sku, p.name, p.unit, m.qty, m.operator, -m.qty * COALESCE(p.unit_cost, 0) AS value FROM movements m JOIN products p ON p.id=m.product_id
+           WHERE m.kind='ADJUST' AND m.qty < 0 AND m.reversal_of IS NULL AND m.created_at >= datetime('now','localtime','-1 day')
+           ORDER BY value DESC""").fetchall()
+    losses = [r for r in losses if (r["value"] or 0) >= 50]
+    pending = db.execute("SELECT COUNT(*) FROM pending_counts WHERE status='pending'").fetchone()[0]
+    cfg = backup.settings(DB_PATH)
+    last = backup.listing(DB_PATH)
+    stale = cfg["hours"] > 0 and (not last or (datetime.now() - datetime.fromisoformat(last[0]["created_at"])).total_seconds() > cfg["hours"] * 7200)
+    off = backup.offsite_status(DB_PATH)
+    off_failed = backup.offsite_configured() and off and not off.get("ok")
+    parts = []
+    if new_low:
+        parts.append("Ranë nën minimum ose mbetën pa stok:\n" + _lines(new_low, lambda s_: f"  {s_['sku']} {s_['name']}: {s_['total']:g} (min {s_['min_stock']:g})"))
+    if new_late:
+        parts.append("Porosi me vonesë:\n" + _lines(new_late, lambda r: f"  {r['number']} {r['supplier']}, pritej më {r['expected_date']}"))
+    if losses:
+        parts.append("Humbje të mëdha në inventarizim (24 orët e fundit):\n" +
+                     _lines(losses, lambda r: f"  {r['sku']}: {r['qty']:g} {r['unit']}, {r['value']:.2f} €, nga {r['operator']}"))
+    if pending:
+        parts.append(f"{pending} numërime presin miratimin e administratorit.")
+    if stale:
+        parts.append("Kopja rezervë automatike nuk është bërë prej kohësh. Kontrolloni faqen Kopjet rezervë.")
+    if off_failed:
+        parts.append(f"Kopja jashtë serverit dështoi: {off.get('error')}")
+    if not parts:
+        return None
+    return f"Vinex Stock: {len(new_low)} artikuj nën minimum, {len(new_late)} porosi me vonesë", "\n\n".join(parts), None
+
+
+def weekly_report(db):
+    """Monday summary for management."""
+    from html import escape
+    stock = stock_summary(db)
+    data = insights.compute(db, stock, supplier_lead=supplier_lead_times(db))
+    order = [i for i in data["items"] if i["status"] == "order_now" and i["order_qty"]]
+    low = [s_ for s_ in stock if s_["min_stock"] > 0 and s_["status"] != "ok"]
+    week_ago = (date.today() - timedelta(days=7)).isoformat()
+    anomalies = [a for a in data["anomalies"] if a["date"] >= week_ago]
+    flows = db.execute("""SELECT kind, COUNT(*) AS n FROM movements WHERE date(created_at) >= ? AND reversal_of IS NULL GROUP BY kind""",
+                       (week_ago,)).fetchall()
+    flow = {r["kind"]: r["n"] for r in flows}
+    value = sum(s_["total"] * s_["unit_cost"] for s_ in stock if s_["unit_cost"] and s_["total"] > 0)
+    open_po = db.execute("""SELECT COUNT(*) AS n, SUM(CASE WHEN expected_date < ? THEN 1 ELSE 0 END) AS late FROM purchase_orders
+                            WHERE status IN ('ordered','partial')""", (date.today().isoformat(),)).fetchone()
+    counts = db.execute("SELECT COUNT(*) AS n, SUM(ABS(counted - system_qty) < 0.0005) AS exact FROM counts WHERE date(created_at) >= ?", (week_ago,)).fetchone()
+    eur = lambda v: f"{v:,.2f} €".replace(",", "X").replace(".", ",").replace("X", ".")
+    head = [("Vlera e stokut", eur(value)), ("Pranime / dalje në 7 ditë", f"{flow.get('IN', 0)} / {flow.get('OUT', 0)}"),
+            ("Porosi blerjeje të hapura", f"{open_po['n']}" + (f", {open_po['late']} me vonesë" if open_po["late"] else "")),
+            ("Nën minimum ose pa stok", str(len(low))),
+            ("Numërime këtë javë", f"{counts['n']}" + (f", {round(100 * (counts['exact'] or 0) / counts['n'])}% të sakta" if counts["n"] else ""))]
+    text_ = ["Përmbledhja javore e stokut, " + date.today().strftime("%d.%m.%Y"), ""] + [f"{k}: {v}" for k, v in head]
+    if order:
+        text_ += ["", "Për t'u porositur tani:"] + [f"  {i['sku']} {i['name']}: porosit {i['order_qty']:g} {i['unit']} "
+                                                    f"(në stok {i['on_hand']:g}, mjafton {i['cover_days'] if i['cover_days'] is not None else '—'} ditë)" for i in order[:20]]
+    if anomalies:
+        text_ += ["", "Lëvizje të pazakonta:"] + [f"  {a['date']} {a['sku']}: {a['reason']}" for a in anomalies[:10]]
+    order_cells = lambda i: (i["sku"], i["name"], "{:g} {}".format(i["order_qty"], i["unit"]))
+    rows = lambda items, cols: "".join("<tr>" + "".join(f"<td style='padding:4px 10px 4px 0;border-bottom:1px solid #ddd'>{escape(str(c))}</td>" for c in cols(i)) + "</tr>" for i in items)
+    html = (f"<div style='font-family:Arial,sans-serif;font-size:14px'><h2 style='margin:0 0 12px'>Përmbledhja javore e stokut</h2>"
+            f"<table>{rows(head, lambda kv: kv)}</table>"
+            + (f"<h3>Për t'u porositur tani</h3><table>{rows(order[:20], order_cells)}</table>" if order else "")
+            + (f"<h3>Lëvizje të pazakonta</h3><table>{rows(anomalies[:10], lambda a: (a['date'], a['sku'], a['reason']))}</table>" if anomalies else "")
+            + "</div>")
+    return "Vinex Stock: përmbledhja javore", "\n".join(text_), html
+
+
+@app.get("/api/admin/notify/preview")
+def notify_preview():
+    db = get_db()
+    subject, body, _ = weekly_report(db)
+    return jsonify(subject=subject, text=body)
+
+
+@app.post("/api/admin/notify/<any(test, report):what>")
+def notify_send(what):
+    db = get_db()
+    msg = ("Vinex Stock: provë", f"Njoftimet punojnë. Dërguar nga {g.user['username']}.", None) if what == "test" else weekly_report(db)
+    try:
+        result = notify.send(*msg)
+    except notify.NotConfigured as e:
+        raise ApiError(str(e))
+    audit(db, "notify", None, what, "", result=result)
+    if not any(v == "ok" for v in result.values()):
+        raise ApiError("Dërgimi dështoi: " + "; ".join(f"{k}: {v}" for k, v in result.items()))
+    return jsonify(result=result)
+
+
+def _alert_on_error(sender, exception, **_):
+    try:
+        db = connect()
+        on = get_setting(db, "error_alerts") == "1"
+        db.close()
+    except Exception:
+        on = True
+    if on:
+        notify.error_alert(request.path, exception)
+
+
+got_request_exception.connect(_alert_on_error, app)
+if os.environ.get("SENTRY_DSN"):
+    try:                                                   # optional: pip install sentry-sdk[flask]
+        import sentry_sdk
+        sentry_sdk.init(dsn=os.environ["SENTRY_DSN"], traces_sample_rate=0, send_default_pii=False)
+    except ImportError:
+        print("[sentry] SENTRY_DSN is set but sentry-sdk is not installed", flush=True)
+
+
+# ---------------------------------------------------------------- Prodata bridge until the API is known
+@app.get("/api/prodata/pending.csv")
+def prodata_pending_csv():
+    """Movements not yet entered in Prodata, oldest first, for entering or importing by hand."""
+    rows = get_db().execute(MOVEMENT_SELECT + " WHERE m.prodata_synced=0 ORDER BY m.id").fetchall()
+    return csv_response("prodata-pending.csv", ["ID", "Data", "Lloji", "Shifra", "Kodi Prodata", "Artikulli", "Lokacioni", "Sasia", "Njësia",
+                                                "Kostoja për njësi", "Loti", "Referenca", "Klienti", "Përdoruesi"],
+                        [[r["id"], r["created_at"], KIND_SQ.get(r["kind"], r["kind"]), r["sku"], prodata_code(r["product_id"]), r["product"],
+                          r["location"], r["qty"], UNIT_SQ.get(r["unit"], r["unit"]), r["unit_cost"] if r["unit_cost"] is not None else "",
+                          r["lot"], r["reference"], r["customer"] or "", r["operator"]] for r in rows])
+
+
+def prodata_code(pid):
+    row = get_db().execute("SELECT prodata_code FROM products WHERE id=?", (pid,)).fetchone()
+    return (row["prodata_code"] or "") if row else ""
+
+
+@app.post("/api/prodata/mark-synced")
+def prodata_mark_synced():
+    """Admin only. Marks movements up to `up_to_id` as entered in Prodata (the ID column of the export)."""
+    d = request.get_json(force=True) or {}
+    up_to = num(d.get("up_to_id"), "up_to_id", 1, places=0)
+    db = get_db()
+    n = db.execute("UPDATE movements SET prodata_synced=1 WHERE prodata_synced=0 AND id<=?", (int(up_to),)).rowcount
+    audit(db, "prodata", None, "mark-synced", "", up_to_id=int(up_to), movements=n)
+    return jsonify(marked=n)
 
 
 # ---------------------------------------------------------------- Prodata (optional)
@@ -1534,13 +2236,18 @@ def run_seed():
 
 
 init_db()
-auth.init(app, get_db, connect, ApiError)  # login, roles, user management; guards every /api route
+auth.init(app, get_db, connect, ApiError, audit)  # login, roles, user management; guards every /api route
 run_seed()
 backup.start_scheduler(DB_PATH)       # daily copy of the database (VINEX_BACKUP_HOURS=0 turns it off)
+notify.start_scheduler(connect, get_setting, set_setting, daily_alerts, weekly_report)   # email / Telegram, when configured
 
 if __name__ == "__main__":
     # Local use. 127.0.0.1 = this PC only; set VINEX_HOST=0.0.0.0 to let other PCs/phones on the LAN open it.
     # Hosted use (Railway etc.) runs `gunicorn app:app` - see Procfile.
     # Hosting platforms (Railway etc.) set PORT and need the app reachable from outside the container.
     default_host = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
-    app.run(host=os.environ.get("VINEX_HOST", default_host), port=int(os.environ.get("PORT") or os.environ.get("VINEX_PORT", "5000")))
+    # HTTPS on the factory network (phone cameras only scan on https): VINEX_TLS_CERT and VINEX_TLS_KEY point to a
+    # certificate and its key, e.g. from `tailscale cert`. Easier: `tailscale serve --bg 5000` - see README.
+    cert, key = os.environ.get("VINEX_TLS_CERT", "").strip(), os.environ.get("VINEX_TLS_KEY", "").strip()
+    app.run(host=os.environ.get("VINEX_HOST", default_host), port=int(os.environ.get("PORT") or os.environ.get("VINEX_PORT", "5000")),
+            ssl_context=(cert, key) if cert and key else None)

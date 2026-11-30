@@ -7,6 +7,7 @@ import csv
 import functools
 import gzip
 import io
+import math
 import os
 import sqlite3
 import threading
@@ -234,7 +235,9 @@ def num(value, field, minimum=None, required=True, places=3):
         return None
     try:
         v = round(float(str(value).replace(",", ".")) if isinstance(value, str) and value.count(",") == 1 and "." not in value else float(value), places)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        raise ApiError(f"{field} duhet të jetë numër")
+    if not math.isfinite(v):  # "inf" / "nan" would poison the ledger: every later sum is inf or NaN
         raise ApiError(f"{field} duhet të jetë numër")
     if minimum is not None and v < minimum:
         raise ApiError(f"{field} duhet të jetë së paku {minimum:g}")
@@ -256,6 +259,13 @@ def balance(db, product_id, location_id, lot=""):
         q += " AND lot=?"
         args.append(lot)
     return round(db.execute(q, args).fetchone()[0], 3)
+
+
+def available(db, product_id, location_id, lot=""):
+    """What can be taken out: the lot balance, but never more than the location holds in total
+    (an issue booked without a lot draws the location down while the lot balances stay as they were)."""
+    have = balance(db, product_id, location_id)
+    return min(have, balance(db, product_id, location_id, lot)) if lot else have
 
 
 def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None):
@@ -667,7 +677,7 @@ def post_movement():
         elif kind == "OUT":
             qty = num(d.get("qty"), "Sasia", 0.001)
             check_whole(db, pid, qty)
-            have = balance(db, pid, lid, lot)
+            have = available(db, pid, lid, lot)
             if qty > have + 1e-9:
                 raise ApiError(f"Stok i pamjaftueshëm{' në lotin ' + lot if lot else ''}: {have:g} në dispozicion, {qty:g} të kërkuara")
             insert_movement(db, pid, lid, "OUT", -qty, lot, reference, note, operator)
@@ -679,7 +689,7 @@ def post_movement():
             require_location(db, to_id, "Lokacioni i destinacionit")
             if int(to_id) == int(lid):
                 raise ApiError("Lokacioni burimor dhe ai i destinacionit duhet të jenë të ndryshëm")
-            have = balance(db, pid, lid, lot)
+            have = available(db, pid, lid, lot)
             if qty > have + 1e-9:
                 raise ApiError(f"Stok i pamjaftueshëm{' në lotin ' + lot if lot else ''}: {have:g} në dispozicion, {qty:g} të kërkuara")
             tid = uuid.uuid4().hex[:12]
@@ -752,11 +762,17 @@ def reverse_movement(mid):
 
 
 # ---------------------------------------------------------------- CSV import / export
+def csv_safe(v):
+    """Text starting with = + - @ (or tab / CR) is run as a formula by Excel; a leading ' keeps it as text.
+    Numbers are left alone, so negative quantities stay numbers."""
+    return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
 def csv_response(filename, header, rows):
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(header)
-    w.writerows(rows)
+    w.writerows([csv_safe(v) for v in r] for r in rows)
     return Response(
         "﻿" + buf.getvalue(),  # BOM so Excel opens it with correct encoding
         mimetype="text/csv",
@@ -909,8 +925,8 @@ def export_reorder():
 
 
 def read_csv(payload):
-    raw = (payload or {}).get("csv", "")
-    if not raw.strip():
+    raw = payload.get("csv", "") if isinstance(payload, dict) else ""
+    if not isinstance(raw, str) or not raw.strip():
         raise ApiError("Skedari është bosh")
     reader = csv.DictReader(io.StringIO(raw.lstrip("﻿")))
     reader.fieldnames = [(h or "").strip().lower() for h in (reader.fieldnames or [])]
@@ -1044,7 +1060,11 @@ def run_seed():
     raw = os.environ.get("VINEX_SEED", "").strip()
     if not raw:
         return
-    import base64, fcntl, json
+    import base64, json
+    try:
+        import fcntl
+    except ImportError:                              # Windows: single process, no lock needed
+        fcntl = None
     try:
         seed = json.loads(gzip.decompress(base64.b64decode(raw)))
     except Exception as e:
@@ -1056,7 +1076,8 @@ def run_seed():
     db.close()
     operator = seed.get("user") or (row["username"] if row else "admin")
     with open(DB_PATH + ".seed.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)             # only one process loads the seed
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)             # only one process loads the seed
         for i, (kind, body) in enumerate(seed["steps"], start=1):
             key = f"seed:{seed['key']}:{i}"
             db = connect()

@@ -59,6 +59,35 @@ class StockTests(unittest.TestCase):
         self.assertEqual(self.move("OUT", 150, lot="A").status_code, 400)  # only 100 in lot A
         self.assertEqual(self.move("OUT", 150).status_code, 201)           # no lot -> whole location
 
+    def test_lot_issue_cannot_take_location_below_zero(self):
+        self.move("IN", 10, lot="A")
+        self.assertEqual(self.move("OUT", 10).status_code, 201)                # no lot: location now empty
+        self.assertEqual(self.move("OUT", 5, lot="A").status_code, 400)        # lot A still says 10, location has 0
+        self.assertEqual(self.move("TRANSFER", 5, lot="A", to_location_id=self.pack).status_code, 400)
+        self.assertEqual(self.total(), 0)
+
+    def test_infinite_and_nan_quantities_rejected(self):
+        for bad in ("inf", "-inf", "nan", 1e999):
+            r = self.move("IN", bad)
+            self.assertEqual(r.status_code, 400, bad)
+        self.assertEqual(self.move("ADJUST", counted="inf").status_code, 400)
+        r = self.c.post("/api/products", json={"sku": "X9", "name": "x", "unit_cost": "inf", "min_stock": "nan"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.total(), 0)
+
+    def test_malformed_import_body_is_a_400(self):
+        self.assertEqual(self.c.post("/api/import/products", json=[1]).status_code, 400)
+        self.assertEqual(self.c.post("/api/import/products", json={"csv": 5}).status_code, 400)
+
+    def test_csv_export_neutralises_formulas(self):
+        self.c.post("/api/products", json={"sku": "=1+1", "name": "@SUM(A1)"})
+        self.move("IN", 5)
+        self.move("OUT", 2)
+        body = self.c.get("/api/export/stock.csv").get_data(as_text=True)
+        self.assertIn("'=1+1,'@SUM(A1)", body)
+        moves = self.c.get("/api/export/movements.csv").get_data(as_text=True)
+        self.assertIn(",-2.0,", moves)                                          # negative numbers stay numbers
+
     def test_transfer_moves_stock_and_keeps_total(self):
         self.move("IN", 300, lot="L1")
         r = self.move("TRANSFER", 100, lot="L1", to_location_id=self.pack)

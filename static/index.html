@@ -1156,7 +1156,8 @@ const shortD = s => sqDate(s, 'dmy');
 const chg = (p, inverse) => p == null ? '' : `<span class="chg ${p > 0.05 ? 'up' : p < -0.05 ? 'down' : 'flat'} ${inverse ? 'inv' : ''}">${p > 0.05 ? '▲' : p < -0.05 ? '▼' : '='} ${fmt(Math.abs(p))}%</span>`;
 const shareBar = (v, max) => `<div class="bar"><span style="width:${max ? Math.max(1, v / max * 100) : 0}%"></span></div>`;
 function downloadCSV(name, header, rows) {
-  const cell = v => { const t = String(v ?? ''); return /[",\n;]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  // text starting with = + - @ would run as an Excel formula; a leading ' keeps it as text (numbers stay numbers)
+  const cell = v => { let t = String(v ?? ''); if (typeof v === 'string' && /^[=+\-@\t\r]/.test(t)) t = "'" + t; return /[",\n;]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
   const blob = new Blob(['﻿' + [header, ...rows].map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }

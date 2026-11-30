@@ -20,6 +20,8 @@ Built one at a time. Each item lands on the Insights page unless noted.
 - [x] **Daily backups** and no double bookings from phones
 - [x] Receipt costs (moving average, cost history), supplier lead time in the advice, customers and demand per customer, weekly report and alerts, lot traceability with certificates, count plan and approvals, labels, USB scanners, change log
 
+- [x] **ML module**: forecast method chosen per product by backtesting (incl. Croston / TSB for intermittent demand), demand patterns, unusual-quantity warning at booking, customer order rhythm, supplier lead-time spread in safety stock
+
 ## Next
 - [ ] **Seasonal forecast**: add yearly seasonality (Holt-Winters) once there are two years of history
 - [ ] **Heat traceability through production**: link each finished-goods lot to the wire-rod heat it was made from (needs production orders)

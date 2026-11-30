@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import sqlite3
+import statistics
 import threading
 import time
 import uuid
@@ -25,6 +26,8 @@ import auth
 import backup
 import costing
 import insights
+import migrations
+import ml
 import notify
 import prodata
 import xlsx
@@ -465,26 +468,42 @@ def close_db(_exc):
         db.close()
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-    db = connect()
-    db.execute("PRAGMA journal_mode=WAL")
-    # the engineer role (norms and prices) needs the users table's role check widened: rebuild it once
+# ---------------------------------------------------------------- database migrations (see migrations.py)
+def m001_base_schema(db):
+    """Every table, index and trigger, created if missing (a new database gets the whole current schema here)."""
+    for stmt in migrations.statements(SCHEMA):
+        db.execute(stmt)
+
+
+def m002_engineer_role(db):
+    """The users table's role check gains 'engineer'. SQLite cannot change a CHECK, so the table is rebuilt -
+    with foreign keys off, which is only possible outside a transaction: this migration manages its own."""
     old = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
-    if old and "'engineer'" not in old["sql"]:
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.executescript("""BEGIN;
-            CREATE TABLE users_new(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','staff','engineer','viewer')),
-                active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
-            INSERT INTO users_new(id, username, password_hash, role, active, created_at)
-                SELECT id, username, password_hash, role, active, created_at FROM users;
-            DROP TABLE users;
-            ALTER TABLE users_new RENAME TO users;
-            COMMIT;""")
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if old and "'engineer'" not in old["sql"]:
+            for stmt in ("""CREATE TABLE users_new(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                              password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','staff','engineer','viewer')),
+                              active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""",
+                         """INSERT INTO users_new(id, username, password_hash, role, active, created_at)
+                              SELECT id, username, password_hash, role, active, created_at FROM users""",
+                         "DROP TABLE users",
+                         "ALTER TABLE users_new RENAME TO users"):
+                db.execute(stmt)
+        migrations.set_version(db, 2)
+        db.execute("COMMIT")
+    except Exception:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    finally:
         db.execute("PRAGMA foreign_keys=ON")
-    db.executescript(SCHEMA)
-    # upgrade databases created by an earlier version
+
+
+def m003_columns(db):
+    """Columns added by the versions before numbered migrations (barcodes, reversals, raw material, weights,
+    purchase orders, receipt costs, customers, suppliers, standard cost and prices)."""
     for table, column, ddl in (("products", "barcode", "ALTER TABLE products ADD COLUMN barcode TEXT"),
                                ("movements", "reversal_of", "ALTER TABLE movements ADD COLUMN reversal_of INTEGER"),
                                ("products", "material_id", "ALTER TABLE products ADD COLUMN material_id INTEGER REFERENCES products(id)"),
@@ -497,11 +516,14 @@ def init_db():
                                ("products", "standard_cost", "ALTER TABLE products ADD COLUMN standard_cost REAL"),
                                ("products", "sell_price", "ALTER TABLE products ADD COLUMN sell_price REAL"),
                                ("products", "norm_id", "ALTER TABLE products ADD COLUMN norm_id INTEGER")):
-        if column not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
+        if not migrations.has_column(db, table, column):
             db.execute(ddl)
-    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_products_barcode ON products(barcode) WHERE barcode IS NOT NULL")
-    # indexes for the queries that grow with the number of movements
-    for ddl in ("CREATE INDEX IF NOT EXISTS ix_mov_reversal ON movements(reversal_of) WHERE reversal_of IS NOT NULL",
+
+
+def m004_indexes(db):
+    """Unique barcodes, and indexes for the queries that grow with the number of movements."""
+    for ddl in ("CREATE UNIQUE INDEX IF NOT EXISTS ux_products_barcode ON products(barcode) WHERE barcode IS NOT NULL",
+                "CREATE INDEX IF NOT EXISTS ix_mov_reversal ON movements(reversal_of) WHERE reversal_of IS NOT NULL",
                 "CREATE INDEX IF NOT EXISTS ix_mov_kind_created ON movements(kind, created_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mov_product_created ON movements(product_id, created_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mov_product_lot ON movements(product_id, location_id, lot)",
@@ -509,27 +531,63 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS ix_mov_customer ON movements(customer_id) WHERE customer_id IS NOT NULL",
                 "CREATE INDEX IF NOT EXISTS ix_mov_lot ON movements(lot) WHERE lot != ''"):
         db.execute(ddl)
-    # stocktakes recorded before the counts table existed: rebuild them from the adjustment notes
-    if not db.execute("SELECT 1 FROM settings WHERE key='counts_backfilled'").fetchone():
-        for m in db.execute("SELECT * FROM movements WHERE kind='ADJUST' AND reversal_of IS NULL AND note LIKE '%Stocktake: counted%'").fetchall():
-            hit = re.search(r"Stocktake: counted (-?[\d.e+]+), system had (-?[\d.e+]+)", m["note"])
-            if hit:
-                db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                           (m["product_id"], m["location_id"], m["lot"] or "", float(hit[2]), float(hit[1]), m["id"], m["operator"], m["created_at"]))
-        db.execute("INSERT INTO settings(key, value) VALUES ('counts_backfilled', '1')")
-    db.execute("DELETE FROM requests WHERE created_at < datetime('now', '-30 days')")
-    if not db.execute("SELECT 1 FROM settings WHERE key='balances_built'").fetchone():
-        rebuild_balances(db)
-        db.execute("INSERT INTO settings(key, value) VALUES ('balances_built', '1')")
-    # cost history starts with today's costs, dated when each product was created (= how stock was valued before)
-    if not db.execute("SELECT 1 FROM settings WHERE key='cost_history_seeded'").fetchone():
-        db.execute("""INSERT INTO cost_history(product_id, cost, source, created_at)
-                      SELECT id, unit_cost, 'start', created_at FROM products WHERE unit_cost IS NOT NULL""")
-        db.execute("INSERT INTO settings(key, value) VALUES ('cost_history_seeded', '1')")
-    db.execute("PRAGMA optimize=0x10002")       # refresh query planner statistics
-    if db.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0:
-        db.execute("INSERT INTO locations(name) VALUES ('Main warehouse')")
-    db.close()
+
+
+def m005_counts_backfill(db):
+    """Stocktakes recorded before the counts table existed: rebuilt from the adjustment notes."""
+    if db.execute("SELECT 1 FROM settings WHERE key='counts_backfilled'").fetchone():
+        return
+    for m in db.execute("SELECT * FROM movements WHERE kind='ADJUST' AND reversal_of IS NULL AND note LIKE '%Stocktake: counted%'").fetchall():
+        hit = re.search(r"Stocktake: counted (-?[\d.e+]+), system had (-?[\d.e+]+)", m["note"])
+        if hit:
+            db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (m["product_id"], m["location_id"], m["lot"] or "", float(hit[2]), float(hit[1]), m["id"], m["operator"], m["created_at"]))
+    db.execute("INSERT INTO settings(key, value) VALUES ('counts_backfilled', '1')")
+
+
+def m006_cost_history(db):
+    """Cost history starts with today's costs, dated when each product was created (how stock was valued before)."""
+    if db.execute("SELECT 1 FROM settings WHERE key='cost_history_seeded'").fetchone():
+        return
+    db.execute("""INSERT INTO cost_history(product_id, cost, source, created_at)
+                  SELECT id, unit_cost, 'start', created_at FROM products WHERE unit_cost IS NOT NULL""")
+    db.execute("INSERT INTO settings(key, value) VALUES ('cost_history_seeded', '1')")
+
+
+def m007_stock_balances(db):
+    """Running stock totals built from the ledger (the triggers keep them up to date from here on)."""
+    if db.execute("SELECT 1 FROM settings WHERE key='balances_built'").fetchone():
+        return
+    db.execute("DELETE FROM stock_balances")
+    db.execute("""INSERT INTO stock_balances(product_id, location_id, lot, qty)
+                  SELECT product_id, location_id, lot, SUM(qty) FROM movements GROUP BY product_id, location_id, lot""")
+    db.execute("INSERT INTO settings(key, value) VALUES ('balances_built', '1')")
+
+
+# (number, what it does, function, runs inside a transaction). Append only; never renumber a released migration.
+MIGRATIONS = [
+    (1, "base schema", m001_base_schema, True),
+    (2, "engineer role", m002_engineer_role, False),
+    (3, "columns from earlier versions", m003_columns, True),
+    (4, "indexes", m004_indexes, True),
+    (5, "stocktake counts from adjustment notes", m005_counts_backfill, True),
+    (6, "cost history", m006_cost_history, True),
+    (7, "running stock totals", m007_stock_balances, True),
+]
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    db = connect()
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        migrations.apply(db, MIGRATIONS, backup=lambda: backup.make(DB_PATH)["name"], log=lambda m: print(m, flush=True))
+        db.execute("DELETE FROM requests WHERE created_at < datetime('now', '-30 days')")
+        db.execute("PRAGMA optimize=0x10002")       # refresh query planner statistics
+        if db.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 0:
+            db.execute("INSERT INTO locations(name) VALUES ('Main warehouse')")
+    finally:
+        db.close()
 
 
 class ApiError(Exception):
@@ -627,6 +685,7 @@ SETTING_DEFAULTS = {
     "error_alerts": "1",        # alert on unexpected server errors
     "cost_tolerance_pct": "10", # flag products whose real cost is this far from the standard cost
     "default_margin_pct": "25", # margin (% of the selling price) suggested for new price lists
+    "ml_forecast": "1",         # reorder advice uses the learned forecast where a product has enough history
 }
 
 
@@ -1456,7 +1515,8 @@ def insights_params():
 def get_insights():
     db = get_db()
     lead, window = insights_params()
-    return jsonify(insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db)))
+    return jsonify(insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db),
+                                    learned=learned_for_advice(db)))
 
 
 @app.get("/api/insights/value")
@@ -1535,7 +1595,8 @@ def analytics_stocktake():
 def export_insights():
     db = get_db()
     lead, window = insights_params()
-    data = insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db))
+    data = insights.compute(db, stock_summary(db), lead_days=lead, window=window, supplier_lead=supplier_lead_times(db),
+                            learned=learned_for_advice(db))
     label = {"order_now": "Porosit tani", "watch": "Porosit së shpejti", "ok": "Mjafton", "no_demand": "Pa kërkesë"}
     rows = [[i["sku"], i["name"], UNIT_SQ.get(i["unit"], i["unit"]), label[i["status"]], i["on_hand"], i["on_order"], i["lead_days"], i["avg_daily"], i["cover_days"],
              i["stockout_date"], i["reorder_point"], i["safety_stock"], i["order_qty"], i["forecast_30d"],
@@ -1743,7 +1804,8 @@ def supplier_lead_times(db):
         ds = actual.get(s_["id"])
         if ds:
             avg = sum(ds) / len(ds)
-            out[s_["id"]] = {"days": max(1, math.ceil(avg)), "source": "actual", "avg": round(avg, 1), "max": round(max(ds)), "n": len(ds)}
+            out[s_["id"]] = {"days": max(1, math.ceil(avg)), "source": "actual", "avg": round(avg, 1), "max": round(max(ds)), "n": len(ds),
+                             "sd": round(statistics.pstdev(ds), 1) if len(ds) >= 3 else None}   # spread: safety stock
         elif s_["lead_days"]:
             out[s_["id"]] = {"days": s_["lead_days"], "source": "supplier", "avg": None, "max": None, "n": 0}
     return out
@@ -1763,7 +1825,7 @@ def list_suppliers():
     for r in rows:
         lt = leads.get(r["id"]) or {}
         out.append({**dict(r), "actual_lead_days": lt.get("avg"), "actual_lead_max": lt.get("max"), "deliveries": lt.get("n", 0),
-                    "lead_used": lt.get("days")})
+                    "lead_used": lt.get("days"), "lead_sd": lt.get("sd")})
     return jsonify(out)
 
 
@@ -2433,6 +2495,76 @@ def export_costing():
 
 
 
+# ---------------------------------------------------------------- learned forecasts (ml.py)
+_ml_memo = {}
+
+
+def learned_forecasts(db):
+    """ml.forecasts for every product, computed once per data version and day (about 1 s on 200,000 movements)."""
+    key = (current_version(db), date.today().isoformat())
+    with _cache_lock:
+        hit = _ml_memo.get("forecasts")
+    if hit and hit[0] == key:
+        return hit[1]
+    result = ml.forecasts(db)
+    with _cache_lock:
+        _ml_memo["forecasts"] = (key, result)
+    return result
+
+
+def learned_for_advice(db):
+    return learned_forecasts(db) if get_setting(db, "ml_forecast") == "1" else None
+
+
+@app.get("/api/ml/forecasts")
+@cached(stale_ok=True)
+def ml_forecasts():
+    db = get_db()
+    f = learned_forecasts(db)
+    rows = []
+    for p in db.execute("SELECT id, sku, name, category, unit FROM products WHERE active=1 ORDER BY sku"):
+        r = f.get(p["id"])
+        if not r:
+            continue
+        rows.append({**dict(p), **{k: r[k] for k in ("model", "pattern", "accuracy", "mae", "baseline_mae", "range", "limited", "weeks", "daily")},
+                     "next4": round(sum(r["forecast"]), 1), "next30": round(r["daily"] * 30, 1),
+                     "gain_pct": round((1 - r["mae"] / r["baseline_mae"]) * 100) if r["mae"] is not None and r["baseline_mae"] else None})
+    modeled = [r for r in rows if not r["limited"]]
+    acc = [r["accuracy"] for r in modeled if r["accuracy"] is not None]
+    gains = [r["gain_pct"] for r in modeled if r["gain_pct"] is not None]
+    count = lambda k: {v: sum(1 for r in modeled if r[k] == v) for v in sorted({r[k] for r in modeled})}
+    return jsonify(products=rows, models=ml.MODEL_NAMES, patterns=ml.PATTERN_NAMES, in_use=get_setting(db, "ml_forecast") == "1",
+                   summary={"products": len(rows), "modeled": len(modeled), "limited": len(rows) - len(modeled),
+                            "median_accuracy": statistics.median(acc) if acc else None,
+                            "median_gain_pct": statistics.median(gains) if gains else None,
+                            "by_model": count("model"), "by_pattern": count("pattern")})
+
+
+@app.get("/api/ml/product/<int:pid>")
+def ml_product(pid):
+    db = get_db()
+    r = learned_forecasts(db).get(pid)
+    p = db.execute("SELECT id, sku, name, unit FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        raise ApiError("Artikulli nuk u gjet", 404)
+    return jsonify(product=dict(p), result=r, models=ml.MODEL_NAMES, patterns=ml.PATTERN_NAMES)
+
+
+@app.get("/api/ml/typical")
+def ml_typical():
+    """Usual issue / receipt sizes of a product, for the "unusual quantity" check while booking."""
+    pid = request.args.get("product_id", type=int)
+    if not pid:
+        raise ApiError("product_id mungon")
+    return jsonify(ml.typical_quantities(get_db(), pid))
+
+
+@app.get("/api/ml/customers")
+@cached(stale_ok=True)
+def ml_customers():
+    return jsonify(ml.customer_rhythm(get_db()))
+
+
 # ---------------------------------------------------------------- customers
 @app.get("/api/customers")
 def list_customers():
@@ -2654,7 +2786,7 @@ def update_settings():
     for k, v in d.items():
         if k not in SETTING_DEFAULTS:
             raise ApiError(f"Cilësim i panjohur: {k}")
-        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts"):
+        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts", "ml_forecast"):
             v = "1" if v in (True, 1, "1", "true") else "0"
         elif k == "alert_hour":
             v = str(int(num(v, "Ora", 0, places=0)))
@@ -2751,7 +2883,7 @@ def weekly_report(db):
     """Monday summary for management."""
     from html import escape
     stock = stock_summary(db)
-    data = insights.compute(db, stock, supplier_lead=supplier_lead_times(db))
+    data = insights.compute(db, stock, supplier_lead=supplier_lead_times(db), learned=learned_for_advice(db))
     order = [i for i in data["items"] if i["status"] == "order_now" and i["order_qty"]]
     low = [s_ for s_ in stock if s_["min_stock"] > 0 and s_["status"] != "ok"]
     week_ago = (date.today() - timedelta(days=7)).isoformat()
@@ -2871,6 +3003,7 @@ def start_maintenance():
                 last = json.loads(get_setting(db, "balances_check") or "null")
                 if datetime.now().hour >= 2 and (not last or last["at"][:10] != date.today().isoformat()):
                     run_balance_check(db)
+                learned_forecasts(db)          # keep the learned forecasts ready, so the ML page opens at once
             except Exception as e:
                 print(f"[maintenance] failed: {e}", flush=True)
             finally:

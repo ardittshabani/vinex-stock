@@ -1508,3 +1508,197 @@ class MovementPagingTests(unittest.TestCase):
         ids = [m["id"] for m in first + second + third]
         self.assertEqual(ids, sorted(ids, reverse=True))
         self.assertEqual(len(set(ids)), 7)
+
+
+OLD_SCHEMA = """
+CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
+    spec TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT 'pcs', min_stock REAL NOT NULL DEFAULT 0, unit_cost REAL, prodata_code TEXT,
+    active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE locations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE movements(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products(id),
+    location_id INTEGER NOT NULL REFERENCES locations(id), kind TEXT NOT NULL CHECK(kind IN ('IN','OUT','ADJUST','TRANSFER_IN','TRANSFER_OUT')),
+    qty REAL NOT NULL, lot TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '', transfer_id TEXT, prodata_synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE INDEX ix_mov_product ON movements(product_id, location_id);
+CREATE INDEX ix_mov_created ON movements(created_at);
+CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin','staff','viewer')), active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO products(sku, name, unit_cost) VALUES ('OLD-1', 'Old bolt', 0.05), ('OLD-2', 'Old nut', NULL);
+INSERT INTO locations(name) VALUES ('Main warehouse'), ('Rack 1');
+INSERT INTO movements(product_id, location_id, kind, qty, lot) VALUES (1, 1, 'IN', 100, 'A'), (1, 2, 'IN', 40, ''), (2, 1, 'IN', 9, '');
+INSERT INTO movements(product_id, location_id, kind, qty, lot, note) VALUES (1, 1, 'ADJUST', -3, 'A', 'Stocktake: counted 97, system had 100');
+INSERT INTO users(username, password_hash, role) VALUES ('boss', 'x', 'admin'), ('worker', 'y', 'staff');
+"""
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "old.db")
+        db = sqlite3.connect(self.path)
+        db.executescript(OLD_SCHEMA)
+        db.close()
+        self.saved_path, self.saved_dir = stock.DB_PATH, os.environ["VINEX_BACKUP_DIR"]
+        stock.DB_PATH = self.path
+        os.environ["VINEX_BACKUP_DIR"] = os.path.join(self.dir, "backups")      # this test's own backups only
+        self.backups = lambda: len(stock.backup.listing(stock.DB_PATH))
+
+    def tearDown(self):
+        stock.DB_PATH = self.saved_path
+        os.environ["VINEX_BACKUP_DIR"] = self.saved_dir
+
+    def test_fresh_database_is_at_the_latest_version(self):
+        stock.DB_PATH = os.path.join(self.dir, "new.db")
+        stock.init_db()
+        db = stock.connect()
+        self.assertEqual(stock.migrations.version(db), len(stock.MIGRATIONS))
+        self.assertTrue(stock.migrations.has_column(db, "products", "sell_price"))
+        db.close()
+        self.assertEqual(self.backups(), 0)                                   # nothing to back up on a new database
+
+    def test_oldest_database_upgrades_with_data_kept(self):
+        before = self.backups()
+        stock.init_db()
+        db = stock.connect()
+        self.assertEqual(stock.migrations.version(db), len(stock.MIGRATIONS))
+        self.assertEqual(self.backups(), before + 1)                          # backed up before upgrading
+        self.assertEqual([r["sku"] for r in db.execute("SELECT sku FROM products ORDER BY id")], ["OLD-1", "OLD-2"])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM movements").fetchone()[0], 4)
+        for t, c in (("products", "barcode"), ("products", "supplier_id"), ("movements", "customer_id"), ("movements", "unit_cost")):
+            self.assertTrue(stock.migrations.has_column(db, t, c), (t, c))
+        self.assertEqual(stock.check_balances(db), [])                        # running totals built from the ledger
+        self.assertEqual(db.execute("SELECT qty FROM stock_balances WHERE product_id=1 AND location_id=1 AND lot='A'").fetchone()[0], 97)
+        self.assertEqual(db.execute("SELECT system_qty, counted FROM counts").fetchone()[:], (100, 97))   # old stocktake recovered
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM cost_history").fetchone()[0], 1)
+        self.assertEqual([r["username"] for r in db.execute("SELECT username FROM users ORDER BY id")], ["boss", "worker"])
+        db.execute("INSERT INTO users(username, password_hash, role) VALUES ('eng', 'h', 'engineer')")
+        db.execute("INSERT INTO movements(product_id, location_id, kind, qty) VALUES (2, 2, 'IN', 5)")   # triggers work
+        self.assertEqual(stock.check_balances(db), [])
+        db.close()
+        stock.init_db()                                                        # second start: nothing to do, no new backup
+        self.assertEqual(self.backups(), before + 1)
+
+    def test_failed_migration_rolls_back_and_stops_start_up(self):
+        stock.init_db()
+        latest = len(stock.MIGRATIONS)
+
+        def boom(db):
+            db.execute("CREATE TABLE half_done(x)")
+            raise RuntimeError("disk on fire")
+        stock.MIGRATIONS.append((latest + 1, "broken", boom, True))
+        try:
+            with self.assertRaises(stock.migrations.MigrationFailed) as e:
+                stock.init_db()
+            self.assertIn(f"migration {latest + 1} (broken) failed", str(e.exception))
+        finally:
+            stock.MIGRATIONS.pop()
+        db = stock.connect()
+        self.assertEqual(stock.migrations.version(db), latest)
+        self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='half_done'").fetchone())
+        db.close()
+
+    def test_numbering_and_statement_splitting(self):
+        with self.assertRaises(ValueError):
+            stock.migrations.apply(stock.connect(), [(1, "a", lambda db: None, True), (3, "c", lambda db: None, True)])
+        parts = stock.migrations.statements("CREATE TABLE a(x); CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; SELECT 2; END; SELECT 3;")
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(parts[1].startswith("CREATE TRIGGER") and parts[1].endswith("END;"))
+
+
+class MLTests(unittest.TestCase):
+    """Learned forecasts: method selection by backtesting, demand patterns, usual quantities, customer rhythm."""
+
+    def test_each_kind_of_demand_gets_a_fitting_method(self):
+        import math, random
+        rnd = random.Random(3)
+        smooth = [100 + rnd.gauss(0, 8) for _ in range(80)]
+        interm = [rnd.choice([0, 0, 0, 300 + rnd.gauss(0, 10)]) for _ in range(80)]
+        trend = [50 + 3 * i + rnd.gauss(0, 5) for i in range(80)]
+        season = [100 + 80 * math.sin(2 * math.pi * i / 52) + rnd.gauss(0, 4) for i in range(104)]
+        r = stock.ml.select(smooth)
+        self.assertEqual((r["pattern"], r["model"]), ("smooth", "ma8"))
+        self.assertGreater(r["accuracy"], 90)
+        r = stock.ml.select(interm)
+        self.assertEqual(r["pattern"], "intermittent")
+        self.assertNotEqual(r["model"], "snaive")                          # no lucky copy of last year without a yearly pattern
+        self.assertGreater(sum(r["forecast"]), 150)                        # and never "nothing will be needed"
+        r = stock.ml.select(trend)
+        self.assertEqual(r["model"], "holt")
+        self.assertLess(r["mae"], r["baseline_mae"])
+        r = stock.ml.select(season)
+        self.assertEqual(r["model"], "snaive")
+        self.assertLessEqual(r["range"][0], sum(r["forecast"]))
+        self.assertGreaterEqual(r["range"][1], sum(r["forecast"]))
+        self.assertTrue(stock.ml.select([5.0] * 10)["limited"])           # short history: plain average, flagged
+
+    def test_patterns(self):
+        self.assertEqual(stock.ml.pattern([10, 11, 9, 10, 12, 10])[0], "smooth")
+        self.assertEqual(stock.ml.pattern([1, 40, 2, 60, 1, 90])[0], "erratic")
+        self.assertEqual(stock.ml.pattern([0, 0, 50, 0, 0, 52, 0, 0, 49])[0], "intermittent")
+        self.assertEqual(stock.ml.pattern([0, 0, 5, 0, 0, 90, 0, 0, 30])[0], "lumpy")
+        self.assertEqual(stock.ml.pattern([0, 0])[0], "none")
+
+    def _db_with_history(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.execute("INSERT INTO locations(name) VALUES ('Main')")
+        db.close()
+        c = client_as("admin", ADMIN_PW)
+        pid = c.post("/api/products", json={"sku": "ML-1", "name": "Bolt"}).get_json()["id"]
+        loc = c.get("/api/locations").get_json()[0]["id"]
+        cust = None
+        db = stock.connect()
+        db.execute("INSERT INTO customers(name) VALUES ('Weekly Ltd')")
+        cust = db.execute("SELECT id FROM customers").fetchone()[0]
+        db.execute("INSERT INTO movements(product_id, location_id, kind, qty, created_at) VALUES (?,?, 'IN', 100000, datetime('now','localtime','-400 days'))", (pid, loc))
+        for d in range(392, 20, -7):                                      # every week, 100 to the same customer; the last one 22 days ago
+            db.execute("INSERT INTO movements(product_id, location_id, kind, qty, customer_id, created_at) VALUES (?,?, 'OUT', -100, ?, datetime('now','localtime', ?))",
+                       (pid, loc, cust, f"-{d} days"))
+        db.close()
+        stock._cache.clear(); stock._ml_memo.clear()
+        return c, pid, loc
+
+    def test_endpoints_and_reorder_advice(self):
+        c, pid, loc = self._db_with_history()
+        d = c.get("/api/ml/forecasts").get_json()
+        row = d["products"][0]
+        self.assertFalse(row["limited"])
+        self.assertTrue(200 <= row["next4"] <= 400, row)                 # 100 a week until three weeks ago, nothing since
+        item = c.get("/api/insights").get_json()["items"][0]
+        self.assertNotEqual(item["method"], "average")                    # advice uses the learned forecast
+        c.put("/api/admin/settings", json={"ml_forecast": False})
+        item = c.get("/api/insights").get_json()["items"][0]
+        self.assertEqual(item["method"], "average")
+        c.put("/api/admin/settings", json={"ml_forecast": True})
+        detail = c.get(f"/api/ml/product/{pid}").get_json()
+        self.assertEqual(len(detail["result"]["history"]), 52)
+
+    def test_unusual_quantity_and_customer_rhythm(self):
+        c, pid, loc = self._db_with_history()
+        t = c.get(f"/api/ml/typical?product_id={pid}").get_json()
+        self.assertEqual(t["OUT"]["median"], 100)
+        self.assertGreater(t["OUT"]["warn_above"], 100)
+        self.assertLess(t["OUT"]["warn_above"], 1000)                     # 1000 instead of 100 would be flagged
+        self.assertIsNone(t["IN"]["warn_above"])                          # one receipt: too few to judge
+        cust = c.get("/api/ml/customers").get_json()[0]
+        self.assertEqual((cust["name"], cust["usual_gap"], cust["status"]), ("Weekly Ltd", 7, "late"))
+        self.assertGreater(cust["days_late"], 10)
+
+    def test_supplier_lead_time_spread_raises_safety_stock(self):
+        lead = {"days": 10, "source": "actual", "sd": 4}
+        stock_rows = [{"id": 1, "sku": "A", "name": "A", "category": "", "unit": "pcs", "total": 0, "on_order": 0, "min_stock": 0,
+                       "unit_cost": 1, "supplier_id": 7, "material_id": None, "material_per_1000": None}]
+        learned = {1: {"limited": False, "daily": 10.0, "sd_daily": 2.0, "model": "ma8"}}
+        db = stock.connect()
+        with_sd = stock.insights.compute(db, stock_rows, supplier_lead={7: lead}, learned=learned)["items"][0]
+        without = stock.insights.compute(db, stock_rows, supplier_lead={7: {**lead, "sd": None}}, learned=learned)["items"][0]
+        db.close()
+        self.assertEqual(without["safety_stock"], round(1.645 * (10 * 2.0 ** 2) ** 0.5))
+        self.assertEqual(with_sd["safety_stock"], round(1.645 * (10 * 2.0 ** 2 + (10 * 4) ** 2) ** 0.5))

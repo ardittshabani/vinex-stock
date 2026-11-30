@@ -60,6 +60,11 @@ Every movement records the signed-in user. Passwords are hashed; 5 wrong attempt
 - **Reverse a movement** (admin) – books an opposite entry instead of deleting; both legs of a transfer are reversed, and it is refused if it would make stock negative.
 - **Insights** (data science, from the movement history) – demand per day with a 4-week trend, days of stock left and expected stock-out date, reorder point with safety stock (95% service level, adjustable supplier lead time), suggested order quantity, 30-day forecast (exponential smoothing), ABC (usage value) and XYZ (demand variability) classes, slow-moving stock, unusual movements (outlier issues, large stocktake losses), and raw material needed: link a finished product to its wire rod with the kg per 1,000 pcs (Products → Edit → Made from, or the `material_sku` / `material_per_1000` CSV columns) and Insights shows how much material production needs now and per 30 days, how long it lasts, and what to order. A second view, *Value and turnover*, shows stock value by month and category, inventory turnover and days of inventory per category and product (CSV download). The **Analytics** section adds an overview with period comparison, a product deep-dive with forecast, warehouse activity and stocktake accuracy (`analytics.py`, endpoints under `/api/analytics/`). See `ROADMAP.md` for what comes next. Downloadable as CSV. Logic in `insights.py`, standard library only.
 - **Standard cost and prices** (menu *Kostot*) – the admin keeps the production operations and their rates (per machine hour, per kg such as zinc plating or heat treatment, per 1,000 such as packing). Engineers write the norm of each product: raw material per 1,000 units, scrap %, operations with hours per 1,000, overhead %, weight. The cost is calculated live while they type, and the norm goes to an admin for approval; only approved norms set the product's **standard cost** (and its raw-material link for the forecast). The page compares the standard with the **real cost** (average purchase price) and with the same norm valued at **today's** steel price and rates, and flags differences over the tolerance (default 10%). Selling prices are proposed from a margin (price = cost ÷ (1 − margin)), approved by an admin, and exported as a price list (pieces priced per 1,000). Every proposal and decision is in the change log.
+- **Learned forecasts (ML)** – *Analitika → Parashikimi (ML)*, standard library only (`ml.py`):
+  - for every product, 7 forecasting methods (8-week average, exponential smoothing slow / fast, Holt with damped trend, Croston and TSB for intermittent demand, same weeks last year when there is a real yearly pattern) are tested on the product's own history: at 12 past weeks each forecasts the next 4 weeks unseen, and the one with the smallest error is used (a simpler one wins near-ties). The page shows each product's accuracy, its demand pattern (smooth, erratic, intermittent, lumpy), the next 4 weeks with a likely range, and a chart of history and forecast.
+  - the reorder advice uses that forecast and its measured error for safety stock (switch in *Cilësimet*); products with under 20 weeks of history keep the plain average. Safety stock also covers how much the supplier's delivery time varies (from 3 full deliveries on).
+  - booking a quantity far above what the product usually sees (learned from the last year) asks "is this right?" before saving.
+  - customers who are late for their next order, judged by each customer's own order rhythm, are listed on the ML and Klientët pages.
 - **Export or print the catalogue** – Products → *Eksporto / Printo*: filter by category, text or inactive items, then
   - **Print / PDF**: a catalogue grouped by category with the columns you choose (spec, unit, weight, minimum, stock on hand and where, cost, selling price, barcode text and scannable Code 128 barcodes); save it as PDF from the print window.
   - **Excel (.xlsx)**: every field in a real Excel file (opens correctly whatever Excel's language or separator settings).
@@ -90,7 +95,9 @@ Quantities are never edited directly: each is the sum of an append-only movement
 | `auth.py` | Login, roles, user management |
 | `backup.py` | Automatic and manual database backups, off-site upload |
 | `notify.py` | Email / Telegram alerts and the weekly report |
+| `migrations.py` | Numbered database migrations |
 | `xlsx.py` | Minimal Excel (.xlsx) writer, standard library only |
+| `ml.py` | Learned forecasts, demand patterns, unusual quantities, customer order rhythm |
 | `costing.py` | Standard cost from engineering norms, prices from margin |
 | `railway.json` | Railway health check and restart policy |
 | `static/index.html` | The whole UI (no build step), works on phone screens |
@@ -112,6 +119,14 @@ Open the site in Chrome or Edge and click the install icon in the address bar (o
 ## Prodata
 
 Not connected yet; the app works fully without it. Movements carry a `prodata_synced` flag and products a `prodata_code`, so the sync can be added in `prodata.py` once the Prodata API documentation is available. Note: a cloud-hosted app can only reach Prodata if Prodata's API is reachable from the internet.
+
+## Database upgrades
+
+The database records which version it is at. On start-up the app runs any newer numbered migrations (`MIGRATIONS` in `app.py`, mechanism in `migrations.py`) in order, each in its own transaction, after taking a backup. If one fails, it is rolled back and the app does not start: the log names the migration and the backup, so the old version can be put back or the problem fixed. Databases from before numbered migrations upgrade the same way. To change the database, append a migration with the next number; never edit or renumber one that has been released.
+
+## Automatic checks
+
+Every pull request runs the API tests on Linux and Windows and a browser smoke test (`tests/e2e/smoke.cjs`) in GitHub Actions (`.github/workflows/ci.yml`). Run them locally with `python -m unittest test_app` and, after `npm install playwright && npx playwright install chromium`, `node tests/e2e/smoke.cjs`.
 
 ## Good to know
 

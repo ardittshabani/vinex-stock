@@ -19,7 +19,7 @@ WEEKDAYS = ["Hën", "Mar", "Mër", "Enj", "Pre", "Sht", "Die"]
 def _where(f, start=None, end=None, alias="m"):
     """SQL filter on date range, category and location. Returns (sql, args)."""
     start, end = start or f["start"], end or f["end"]
-    sql = [f"date({alias}.created_at) BETWEEN ? AND ?"]
+    sql = [f"{alias}.created_at >= ? AND {alias}.created_at < date(?, '+1 day')"]   # no date() on the column: the index is used
     args = [start.isoformat(), end.isoformat()]
     if f.get("category"):
         sql.append("p.category = ?")
@@ -159,21 +159,21 @@ def product(db, pid, f, stock_row):
         start = min(date.fromisoformat(first), end)   # no empty months before the product's first movement
     la = [loc] if loc else []
     lsql = " AND m.location_id = ?" if loc else ""
-    opening = db.execute(f"SELECT COALESCE(SUM(m.qty), 0) FROM movements m WHERE m.product_id = ? AND date(m.created_at) < ?{lsql}",
+    opening = db.execute(f"SELECT COALESCE(SUM(m.qty), 0) FROM movements m WHERE m.product_id = ? AND m.created_at < ?{lsql}",
                          [pid, start.isoformat()] + la).fetchone()[0]
     per_day = {}
     for r in db.execute(
             f"""SELECT date(m.created_at) AS d, m.kind, SUM(m.qty) AS q
-                FROM movements m WHERE m.product_id = ? AND date(m.created_at) BETWEEN ? AND ?{lsql} GROUP BY d, m.kind""",
+                FROM movements m WHERE m.product_id = ? AND m.created_at >= ? AND m.created_at < date(?, '+1 day'){lsql} GROUP BY d, m.kind""",
             [pid, start.isoformat(), end.isoformat()] + la):
         per_day.setdefault(r["d"], {})[r["kind"]] = r["q"]
     issued_clean = {r["d"]: -r["q"] for r in db.execute(
         f"""SELECT date(m.created_at) AS d, SUM(m.qty) AS q FROM movements m
-            WHERE m.product_id = ? AND m.kind = 'OUT' AND {CLEAN} AND date(m.created_at) BETWEEN ? AND ?{lsql} GROUP BY d""",
+            WHERE m.product_id = ? AND m.kind = 'OUT' AND {CLEAN} AND m.created_at >= ? AND m.created_at < date(?, '+1 day'){lsql} GROUP BY d""",
         [pid, start.isoformat(), end.isoformat()] + la)}
     received_clean = {r["d"]: r["q"] for r in db.execute(
         f"""SELECT date(m.created_at) AS d, SUM(m.qty) AS q FROM movements m
-            WHERE m.product_id = ? AND m.kind = 'IN' AND {CLEAN} AND date(m.created_at) BETWEEN ? AND ?{lsql} GROUP BY d""",
+            WHERE m.product_id = ? AND m.kind = 'IN' AND {CLEAN} AND m.created_at >= ? AND m.created_at < date(?, '+1 day'){lsql} GROUP BY d""",
         [pid, start.isoformat(), end.isoformat()] + la)}
 
     days, bal = [], opening
@@ -203,15 +203,15 @@ def product(db, pid, f, stock_row):
         weekday[date.fromisoformat(x["date"]).weekday()] += x["issued"]
     months = db.execute(
         f"""SELECT strftime('%Y-%m', m.created_at) AS month, -SUM(m.qty) AS qty FROM movements m
-            WHERE m.product_id = ? AND m.kind = 'OUT' AND {CLEAN} AND date(m.created_at) >= ?{lsql} GROUP BY month ORDER BY month""",
+            WHERE m.product_id = ? AND m.kind = 'OUT' AND {CLEAN} AND m.created_at >= ?{lsql} GROUP BY month ORDER BY month""",
         [pid, (end.replace(day=1) - timedelta(days=730)).replace(day=1).isoformat()] + la).fetchall()
     refs = db.execute(
         f"""SELECT COALESCE(NULLIF(m.reference, ''), '(no reference)') AS reference, -SUM(m.qty) AS qty, COUNT(*) AS lines
-            FROM movements m WHERE m.product_id = ? AND m.kind = 'OUT' AND {CLEAN} AND date(m.created_at) BETWEEN ? AND ?{lsql}
+            FROM movements m WHERE m.product_id = ? AND m.kind = 'OUT' AND {CLEAN} AND m.created_at >= ? AND m.created_at < date(?, '+1 day'){lsql}
             GROUP BY reference ORDER BY qty DESC LIMIT 8""", [pid, start.isoformat(), end.isoformat()] + la).fetchall()
     people = db.execute(
         f"""SELECT m.operator, COUNT(*) AS lines, SUM(CASE WHEN m.kind = 'OUT' THEN -m.qty ELSE 0 END) AS issued
-            FROM movements m WHERE m.product_id = ? AND {CLEAN} AND m.kind != 'TRANSFER_IN' AND date(m.created_at) BETWEEN ? AND ?{lsql}
+            FROM movements m WHERE m.product_id = ? AND {CLEAN} AND m.kind != 'TRANSFER_IN' AND m.created_at >= ? AND m.created_at < date(?, '+1 day'){lsql}
             GROUP BY m.operator ORDER BY lines DESC LIMIT 8""", [pid, start.isoformat(), end.isoformat()] + la).fetchall()
     lots = db.execute(
         """SELECT l.name AS location, m.lot, ROUND(SUM(m.qty), 3) AS qty FROM movements m JOIN locations l ON l.id = m.location_id
@@ -257,13 +257,13 @@ def activity(db, f):
                    SUM(m.kind = 'IN') AS received, SUM(m.kind = 'OUT') AS issued, SUM(m.kind = 'TRANSFER_OUT') AS transfers,
                    SUM(m.kind = 'ADJUST') AS stocktakes, SUM(m.reversal_of IS NOT NULL) AS reversals,
                    COUNT(DISTINCT m.product_id) AS products, MAX(m.created_at) AS last
-            {base} GROUP BY operator ORDER BY lines DESC""", a).fetchall()
+            {base} GROUP BY operator ORDER BY lines DESC, operator""", a).fetchall()
     places = db.execute(
         f"""SELECT l.name AS location, COUNT(*) AS lines,
                    SUM(CASE WHEN m.qty > 0 THEN m.qty * COALESCE(p.unit_cost, 0) ELSE 0 END) AS value_in,
                    SUM(CASE WHEN m.qty < 0 THEN -m.qty * COALESCE(p.unit_cost, 0) ELSE 0 END) AS value_out
             FROM movements m JOIN products p ON p.id = m.product_id JOIN locations l ON l.id = m.location_id
-            WHERE {w} AND COALESCE(m.reference, '') != 'OPENING' GROUP BY l.id ORDER BY lines DESC""", a).fetchall()
+            WHERE {w} AND COALESCE(m.reference, '') != 'OPENING' GROUP BY l.id ORDER BY lines DESC, l.name""", a).fetchall()
     totals = {g: sum(x[g] for x in daily) for g in ("received", "issued", "transfer", "stocktake")}
     busiest_slot = max(((heat[i][h], i, h) for i in range(7) for h in range(24)), default=(0, 0, 0))
     work_days = [x for x in daily if sum(x[g] for g in totals)]

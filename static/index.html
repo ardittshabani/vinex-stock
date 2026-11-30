@@ -143,6 +143,23 @@
 
   /* ---------- data grids ---------- */
   .tablewrap { overflow:auto; }
+  /* desktop: a long table scrolls inside its panel, so the header row stays in view */
+  @media (min-width: 761px) { #view .tablewrap { max-height:calc(100vh - 170px); } }
+  th.tsort { cursor:pointer; user-select:none; padding:0; } th.tsort > button { all:unset; display:flex; gap:4px; align-items:center; width:100%; box-sizing:border-box; padding:6px 10px; cursor:pointer; }
+  th.num.tsort > button { justify-content:flex-end; } th.tsort:hover { background:#e3e7ee; } th.tsort > button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+  th.tsort .arr { opacity:.35; } th.tsort[aria-sort] .arr { opacity:1; }
+  .col-off { display:none !important; } tr[hidden] { display:none !important; }
+  .ttools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 8px; border-bottom:1px solid var(--line); background:#f7f8fa; font-size:10.5px; color:var(--muted); }
+  .ttools .tf { display:flex; align-items:center; gap:6px; background:#fff; border:1px solid #c5cad4; border-radius:var(--r-ctl); padding:0 8px; height:26px; flex:0 1 260px; }
+  .ttools .tf input { border:0; outline:0; font:inherit; color:var(--ink); width:100%; background:none; }
+  .ttools .sp { flex:1; } .ttools label { display:flex; gap:5px; align-items:center; cursor:pointer; } .ttools details.dd > summary { padding:3px 8px; border:1px solid #c5cad4; border-radius:var(--r-ctl); background:#fff; color:var(--ink); }
+  .ttools .menu label { padding:5px 8px; } .ttools .menu label:hover { background:var(--hover); }
+  tbody tr[data-open] { cursor:pointer; } tbody tr[data-open]:focus { outline:2px solid var(--accent); outline-offset:-2px; }
+  body.compact #view td { padding-top:3px; padding-bottom:3px; } body.compact #view td .sku { display:inline; } body.compact #view td .sub { display:inline; margin-left:6px; } body.compact #view td .sub + .sub { margin-left:6px; }
+  @media (hover:hover) and (min-width:761px) { #view tbody tr .rowacts > .link { opacity:.45; } #view tbody tr:hover .rowacts > .link, #view tbody tr:focus-within .rowacts > .link { opacity:1; } }
+  details.rowmenu > summary { padding:0 8px; font-size:15px; line-height:1; color:var(--muted); border-radius:3px; } details.rowmenu > summary:hover { background:var(--line-2); color:var(--ink); }
+  details.rowmenu .menu { min-width:180px; }
+  .tfoot-sum { font-weight:500; color:var(--ink); }
   table { width:100%; border-collapse:collapse; }
   th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line-2); border-right:1px solid var(--line-2); vertical-align:middle; }
   th:last-child, td:last-child { border-right:0; }
@@ -172,6 +189,8 @@
   .polines input, .polines select { width:100%; min-width:0; } .polines .q { width:110px; } .polines .c { width:100px; }
   .polines .sub { font-size:10px; color:var(--muted); margin-top:2px; }
   .late { color:var(--out); font-weight:500; }
+  .phone-only, td.phone-cell { display:none; } @media (max-width:760px) { .phone-only { display:inline; } }
+  .statusbar .warn-s { color:#f0c36d; }
   svg.i.sm { width:11px; height:11px; vertical-align:-1px; }
   .kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:0 0 12px; }
   .kv dt { color:var(--muted); } .kv dd { margin:0; }
@@ -300,6 +319,18 @@
     table.cards.stock .c-prod { grid-area:1 / 1; } table.cards.stock .c-qty { grid-area:1 / 2; text-align:right; }
     table.cards.stock .c-gauge { grid-area:2 / 1 / 3 / 3; padding:6px 0 2px; }
     table.cards.stock .c-status { grid-area:3 / 1; } table.cards.stock .rowacts { grid-area:3 / 2; padding:0; }
+    /* movements and products: three short lines instead of one labelled line per field */
+    table.cards.flow tr { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 12px; align-items:baseline; }
+    table.cards.flow td { display:none; padding:0; text-align:left; overflow:visible; font-size:12px; }
+    table.cards.flow td::before { content:none; }
+    table.cards.flow td.f-main { display:block; grid-area:1 / 1; font-size:13px; }
+    table.cards.flow td.f-num { display:block; grid-area:1 / 2; text-align:right; font-size:14px; }
+    table.cards.flow td.f-meta { display:block; grid-area:2 / 1; }
+    table.cards.flow td.f-end { display:block; grid-area:2 / 2; text-align:right; color:var(--muted); }
+    table.cards.flow td.f-line { display:block; grid-area:3 / 1; color:var(--muted); }
+    table.cards.flow td.f-line:empty { display:none; }
+    table.cards.flow td.rowacts { display:block; grid-area:3 / 2; text-align:right; padding:0; }
+    .ttools .cols, .ttools .compact { display:none; }
   }
 </style>
 </head>
@@ -343,7 +374,8 @@ const sqDate = (v, f) => {
   const d = v instanceof Date ? v : new Date(String(v).length === 10 ? v + 'T00:00:00' : String(v).replace(' ', 'T'));
   if (isNaN(d)) return String(v);
   const D = d.getDate(), M = MUAJ[d.getMonth()], Y = d.getFullYear(), T = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  return { dm: `${D} ${M}`, dmy: `${D} ${M} ${Y}`, m: M, my: `${M} ${String(Y).slice(2)}`, dmt: `${D} ${M}, ${T}`, t: T, wdmy: `${DITA[d.getDay()]}, ${D} ${M} ${Y}` }[f];
+  const yr = Y === new Date().getFullYear() ? '' : ` ${Y}`;      // "1 mar" this year, "1 mar 2025" otherwise
+  return { dm: `${D} ${M}${yr}`, dmy: `${D} ${M} ${Y}`, m: M, my: `${M} ${String(Y).slice(2)}`, dmt: `${D} ${M}${yr}, ${T}`, t: T, wdmy: `${DITA[d.getDay()]}, ${D} ${M} ${Y}` }[f];
 };
 const UNIT = u => u === 'pcs' ? 'copë' : (u || '');
 /* the other unit, from the weight of 1,000 pieces: copë -> kg, kg -> copë */
@@ -406,6 +438,7 @@ async function api(path, opts = {}) {
     throw new Error('Nuk ka lidhje me serverin. Kontrolloni rrjetin dhe provoni përsëri' + (opts.body?.client_id ? ' - nuk do të regjistrohet dy herë.' : '.'));
   }
   const data = await res.json().catch(() => ({}));
+  if (res.headers.get('X-Vinex-Stale')) state.stale = true;   // analytics from just before the last save, being recalculated
   if (res.status === 401 && path !== '/login') showLogin();
   if (!res.ok) { const err = new Error(data.error || res.statusText); err.data = data; throw err; }
   if (opts.method && opts.method !== 'GET') state.dirty = true;
@@ -504,10 +537,17 @@ async function loadBase(force) {
   [state.products, state.locations, state.stock, state.settings] = await Promise.all([api('/products?all=1'), api('/locations'), api('/stock'), api('/settings')]);
   state.baseAt = Date.now();
 }
-async function show(force) {
+async function show(force, retry = 0) {
   renderNav();
+  state.stale = false;
+  state.rowOpen = null;                    // each page says what clicking one of its rows opens
   try { await loadBase(force); await VIEWS[state.tab](); renderStatus(); }
   catch (e) { $('#view').innerHTML = `<div class="err" style="margin-top:14px">${esc(e.message)}</div>`; }
+  if (state.stale && retry < 3) {          // show the last figures now, the fresh ones in a moment
+    const tab = state.tab;
+    $('#statusbar').insertAdjacentHTML('afterbegin', '<span class="warn-s">Shifrat po përditësohen…</span>');
+    setTimeout(() => { if (state.tab === tab && !$('#dlg').open) show(false, retry + 1); }, 2500);
+  }
 }
 /* page frame: dark title strip (group, title, summary) and a tool bar for the page's actions */
 const phead = (title, sub, acts = '') => `<div class="titlebar"><span class="crumb">${esc(tabInfo(state.tab)?.[3] || '')}</span><h1>${title}</h1><span class="tsub">${sub || ''}</span></div>
@@ -580,14 +620,19 @@ const kindClass = r => r.kind === 'ADJUST' ? 'adj' : r.qty > 0 ? 'in' : 'outq';
 const kindCell = r => `<span class="${kindClass(r)} strong">${KIND_LABEL[r.kind] || r.kind}</span>`;
 const signed = n => (n > 0 ? '+' : n < 0 ? '−' : '') + fmt(Math.abs(n));
 const when = s => sqDate(s, 'dmt');
+const movMenu = r => `<details class="dd rowmenu"><summary aria-label="Veprime për lëvizjen #${r.id}" title="Veprime">⋯</summary><div class="menu">
+    <button type="button" onclick="showHistory(${r.product_id})">Historiku i artikullit</button>${r.lot ? `<button type="button" data-trace="${esc(r.lot)}">Gjurmo lotin ${esc(r.lot)}</button>` : ''}
+    ${isAdmin() && !r.reversed && !r.reversal_of ? `<button type="button" onclick="reverseDialog(${r.id})" style="color:var(--out)">Storno lëvizjen…</button>` : ''}</div></details>`;
 const movRows = list => list.map(r => `<tr class="${r.reversed || r.reversal_of ? 'dim' : ''}">
-  <td data-label="Kur" class="muted small" style="white-space:nowrap">${esc(when(r.created_at))}</td>
-  <td data-label="Lloji">${kindCell(r)}${r.reversal_of ? ' <span class="tag">reversal</span>' : ''}${r.reversed ? ' <span class="tag">reversed</span>' : ''}</td>
-  <td data-label="Artikulli"><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.product)}</div></td><td data-label="Lokacioni">${esc(r.location)}</td>
-  <td data-label="Sasia" class="num"><span class="qty ${kindClass(r)}">${signed(r.qty)}</span><span class="unit">${esc(UNIT(r.unit))}</span></td>
+  <td data-label="Kur" class="muted small f-end" style="white-space:nowrap" data-sort="${esc(r.created_at)}">${esc(when(r.created_at))}</td>
+  <td data-label="Lloji">${kindCell(r)}${r.reversal_of ? ' <span class="tag">storno</span>' : ''}${r.reversed ? ' <span class="tag">e stornuar</span>' : ''}</td>
+  <td data-label="Artikulli" class="f-main"><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.product)}</div></td><td data-label="Lokacioni">${esc(r.location)}</td>
+  <td data-label="Sasia" class="num f-num" data-sort="${r.qty}"><span class="qty ${kindClass(r)}">${signed(r.qty)}</span><span class="unit">${esc(UNIT(r.unit))}</span></td>
   <td data-label="Loti">${r.lot ? `<button class="link" data-trace="${esc(r.lot)}" title="Gjurmo këtë lot">${esc(r.lot)}</button>` : ''}</td><td data-label="Referenca">${esc(r.reference)}${r.customer ? `<div class="sub">${icon('person', 'i sm')} ${esc(r.customer)}</div>` : ''}</td><td data-label="Shënimi" class="small muted">${esc(r.note)}</td><td data-label="Nga" class="small">${esc(r.operator)}</td>
-  ${isAdmin() ? `<td class="rowacts">${!r.reversed && !r.reversal_of ? `<button class="link" onclick="reverseDialog(${r.id})">Storno</button>` : ''}</td>` : ''}</tr>`).join('');
-const movHead = () => '<tr><th>Kur</th><th>Lloji</th><th>Artikulli</th><th>Lokacioni</th><th class="num">Sasia</th><th>Loti</th><th>Referenca</th><th>Shënimi</th><th>Nga</th>' + (isAdmin() ? '<th></th>' : '') + '</tr>';
+  <td class="rowacts">${movMenu(r)}</td>
+  <td class="phone-cell f-meta">${kindCell(r)} · ${esc(r.location)}${r.lot ? ` · <button class="link" data-trace="${esc(r.lot)}">${esc(r.lot)}</button>` : ''}</td>
+  <td class="phone-cell f-line">${[r.reference, r.customer, r.operator].filter(Boolean).map(esc).join(' · ')}</td></tr>`).join('');
+const movHead = () => '<tr><th>Kur</th><th>Lloji</th><th>Artikulli</th><th>Lokacioni</th><th class="num">Sasia</th><th>Loti</th><th>Referenca</th><th>Shënimi</th><th>Nga</th><th data-nosort aria-label="Veprime"></th></tr>';
 
 function openDialog(html, onSubmit) {
   const dlg = $('#dlg');
@@ -668,7 +713,7 @@ function stockTable() {
   const { key, dir } = state.stockSort, by = SORTERS[key];
   rows.sort((a, b) => { const x = by(a), y = by(b); return (x < y ? -1 : x > y ? 1 : 0) * dir; });
   return `<table class="cards stock"><thead><tr>${sortHead('Artikulli', 'sku')}${sortHead('Kategoria', 'category')}<th>Niveli</th>${sortHead('Në stok', 'total', 'num')}${sortHead('Statusi', 'status')}<th></th></tr></thead><tbody>${rows.map(s => `
-    <tr><td class="c-prod"><div class="sku">${esc(s.sku)}</div><div class="sub">${esc(s.name)}${s.spec ? ` · ${esc(s.spec)}` : ''}</div></td>
+    <tr data-open="${s.id}"><td class="c-prod"><div class="sku">${esc(s.sku)}</div><div class="sub">${esc(s.name)}${s.spec ? ` · ${esc(s.spec)}` : ''}</div></td>
     <td class="hm muted">${esc(s.category)}</td>
     <td class="c-gauge" style="width:18%">${gauge(s)}</td>
     <td class="num c-qty"><span class="qty">${fmt(s.total)}</span><span class="unit">${esc(UNIT(s.unit))}</span>${altLine(s.total, s)}
@@ -691,6 +736,7 @@ function showHistory(pid) {
   state.movQ = ''; state.movKind = ''; go('movements');
 }
 async function viewStock() {
+  state.rowOpen = id => lotsDialog(+id);
   const low = state.stock.filter(s => s.status !== 'ok').length;
   $('#view').innerHTML = phead('Lista e stokut', `${state.stock.length} artikuj${low ? `, ${low} në ose nën minimum` : ''}`, canMove() ? `
       <button class="btn primary" onclick="movementDialog('IN')">${icon('plus')}Pranim <span class="k">F2</span></button>
@@ -856,6 +902,7 @@ function bindInsightsHead() {
   $('#win').onchange = e => { state.window = +e.target.value; reload(); };
 }
 async function viewInsights() {
+  state.rowOpen = id => openProduct(+id);
   if (state.insView === 'value') return viewValue();
   const q = `lead_days=${state.lead}&window=${state.window}`;
   const d = await api('/insights?' + q), s = d.summary;
@@ -873,7 +920,7 @@ async function viewInsights() {
       ${isAdmin() && d.items.some(i => i.order_qty) ? `<button class="link" id="mkpo">Krijo porosi blerjeje nga këshillat</button>` : ''}
       ${action.length ? `<div class="seg" role="group" aria-label="Shfaq"><button data-all="0" class="${!state.insAll ? 'on' : ''}">Kërkojnë veprim (${action.length})</button><button data-all="1" class="${state.insAll ? 'on' : ''}">Të gjithë artikujt</button></div>` : ''}</div>
       <div class="tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th>Këshilla</th><th class="num">Në stok</th><th class="num">Përdorim në ditë</th><th class="num">Mjafton për</th><th>30 ditët e fundit</th><th class="num">Riporosit te</th><th class="num">Porosit</th><th title="ABC: pjesa në vlerën e përdorimit. XYZ: sa e qëndrueshme është kërkesa.">Klasa</th></tr></thead><tbody>
-      ${list.map(i => `<tr><td><div class="sku">${esc(i.sku)}</div><div class="sub">${esc(i.name)}</div></td>
+      ${list.map(i => `<tr data-open="${i.id}"><td><div class="sku">${esc(i.sku)}</div><div class="sub">${esc(i.name)}</div></td>
         <td data-label="Këshilla"><span class="pill ${INS[i.status][0]}">${INS[i.status][1]}</span></td>
         <td data-label="Në stok" class="num"><span class="qty">${fmt(i.on_hand)}</span><span class="unit">${esc(UNIT(i.unit))}</span>${i.on_order ? `<div class="sub">+${fmt(i.on_order)} në porosi</div>` : ''}</td>
         <td data-label="Përdorim në ditë" class="num">${rate(i.avg_daily)}${i.trend_pct ? `<div class="sub" title="4 javët e fundit krahasuar me 4 javët paraprake">${i.trend_pct > 0 ? '▲' : '▼'} ${Math.abs(i.trend_pct)}%</div>` : ''}</td>
@@ -1016,13 +1063,17 @@ function materialDialog(m) {
 /* ---------- products ---------- */
 async function viewProducts() {
   await loadSuppliers();
+  state.rowOpen = id => isAdmin() ? productDialog(+id) : lotsDialog(+id);
   $('#view').innerHTML = phead('Artikujt', `${state.products.length} në katalog`, (isAdmin() ? `<button class="btn primary" onclick="productDialog()">${icon('plus')}Artikull i ri</button>
       ${moreMenu(`<button onclick="importDialog('products')">Importo artikujt (CSV)</button><button onclick="importDialog('opening-stock')">Importo stokun fillestar (CSV)</button>`)}` : '')
       + ` <button class="btn" onclick="catalogDialog()">${icon('download')}Eksporto / Printo</button> <button class="btn" onclick="productLabelsPicker()">${icon('products')}Printo etiketa</button>`) + `
-    <section class="panel tablewrap">${state.products.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th>Kategoria</th><th>Specifikimi</th><th>Njësia</th><th class="num">Pesha / 1.000 copë</th><th class="num">Minimumi</th><th class="num">Kosto/njësi</th><th>Barkodi</th><th>Kodi Prodata</th><th></th></tr></thead><tbody>${state.products.map(p => `
-      <tr><td><div class="sku">${esc(p.sku)} ${p.active ? '' : '<span class="pill off">Joaktiv</span>'}</div><div class="sub">${esc(p.name)}</div>${p.supplier_id ? `<div class="sub">${icon('truck', 'i sm')} ${esc((state.suppliers || []).find(s => s.id === p.supplier_id)?.name || '')}</div>` : ''}${p.material_id ? `<div class="sub">Prodhohet nga ${esc(state.products.find(x => x.id === p.material_id)?.sku || '')}, ${fmt(p.material_per_1000)} ${esc(UNIT(state.products.find(x => x.id === p.material_id)?.unit))} për 1.000</div>` : ''}</td><td data-label="Kategoria">${esc(p.category)}</td><td data-label="Specifikimi" class="small">${esc(p.spec)}</td><td data-label="Njësia">${esc(UNIT(p.unit))}</td><td data-label="Pesha / 1.000 copë" class="num">${p.kg_per_1000 ? fmt(p.kg_per_1000) + ' kg' : ''}</td>
-      <td data-label="Minimumi" class="num">${fmt(p.min_stock)}</td><td data-label="Kosto/njësi" class="num">${p.unit_cost != null ? money(p.unit_cost) : ''}</td><td data-label="Barkodi" class="small">${esc(p.barcode)}</td><td data-label="Kodi Prodata">${esc(p.prodata_code)}</td>
-      <td class="rowacts">${isAdmin() ? `<button class="link" onclick="productDialog(${p.id})">Ndrysho</button>` : ''}</td></tr>`).join('')}</tbody></table><div class="gridfoot"><span>${state.products.length} artikuj, ${state.products.filter(p => !p.active).length} joaktivë</span></div>`
+    <section class="panel tablewrap">${state.products.length ? `<table class="cards flow" data-key="products"><thead><tr><th>Artikulli</th><th>Kategoria</th><th>Specifikimi</th><th>Njësia</th><th class="num">Pesha / 1.000 copë</th><th class="num">Minimumi</th><th class="num">Kosto/njësi</th><th>Barkodi</th><th>Kodi Prodata</th><th data-nosort aria-label="Veprime"></th></tr></thead><tbody>${state.products.map(p => `
+      <tr data-open="${p.id}"><td class="f-main"><div class="sku">${esc(p.sku)} ${p.active ? '' : '<span class="pill off">Joaktiv</span>'}</div><div class="sub">${esc(p.name)}</div>${p.supplier_id ? `<div class="sub">${icon('truck', 'i sm')} ${esc((state.suppliers || []).find(s => s.id === p.supplier_id)?.name || '')}</div>` : ''}${p.material_id ? `<div class="sub">Prodhohet nga ${esc(state.products.find(x => x.id === p.material_id)?.sku || '')}, ${fmt(p.material_per_1000)} ${esc(UNIT(state.products.find(x => x.id === p.material_id)?.unit))} për 1.000</div>` : ''}</td><td data-label="Kategoria">${esc(p.category)}</td><td data-label="Specifikimi" class="small">${esc(p.spec)}</td><td data-label="Njësia">${esc(UNIT(p.unit))}</td><td data-label="Pesha / 1.000 copë" class="num" data-sort="${p.kg_per_1000 ?? ''}">${p.kg_per_1000 ? fmt(p.kg_per_1000) + ' kg' : ''}</td>
+      <td data-label="Minimumi" class="num" data-sort="${p.min_stock}">${fmt(p.min_stock)}</td><td data-label="Kosto/njësi" class="num f-num" data-sort="${p.unit_cost ?? ''}">${p.unit_cost != null ? money(p.unit_cost) : ''}</td><td data-label="Barkodi" class="small">${esc(p.barcode)}</td><td data-label="Kodi Prodata">${esc(p.prodata_code)}</td>
+      <td class="rowacts">${isAdmin() ? `<button class="link" onclick="productDialog(${p.id})">Ndrysho</button>` : ''}</td>
+      <td class="phone-cell f-meta">${[p.category, p.spec, UNIT(p.unit)].filter(Boolean).map(esc).join(' · ')}</td>
+      <td class="phone-cell f-end">${p.min_stock ? 'min ' + fmt(p.min_stock) : ''}</td>
+      <td class="phone-cell f-line">${[p.barcode, p.prodata_code].filter(Boolean).map(esc).join(' · ')}</td></tr>`).join('')}</tbody></table><div class="gridfoot"><span>${state.products.length} artikuj, ${state.products.filter(p => !p.active).length} joaktivë</span></div>`
       : `<div class="empty"><b>Ende pa artikuj</b>${isAdmin() ? 'Shtoni një, ose importoni listën nga një skedar CSV.' : 'Administratori mund të shtojë artikuj.'}</div>`}</section>`;
 }
 function productDialog(id, presetFields) {
@@ -1104,12 +1155,30 @@ async function viewMovements() {
       <div class="search">${icon('search')}<input type="search" id="mq" placeholder="Kërko shifrën, lotin, referencën, lokacionin" aria-label="Kërko lëvizjet" value="${esc(state.movQ)}"></div>
       <select id="mk" aria-label="Lloji"><option value="">Të gjitha llojet</option>${Object.entries(KIND_LABEL).map(([k, l]) => `<option value="${k}" ${state.movKind === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
     <section class="panel tablewrap" id="movtable"></section>`;
+  let rows = [], more = false;
+  const PAGE = 500;
+  const render = () => {
+    // net quantity per unit of what is listed, when the list is narrowed (one product, a search or a kind)
+    const narrowed = state.movProduct || state.movQ || state.movKind;
+    const net = {}; rows.forEach(r => { net[r.unit] = (net[r.unit] || 0) + r.qty; });
+    $('#movtable').innerHTML = rows.length ? `<table class="cards flow" data-key="movements"><thead>${movHead()}</thead><tbody>${movRows(rows)}</tbody></table>
+      <div class="gridfoot"><span>${rows.length} lëvizje${more ? ', më të vjetrat më poshtë' : ''}</span>${narrowed ? `<span class="tfoot-sum">Neto: ${Object.entries(net).map(([u, q]) => `${signed(Math.round(q * 1000) / 1000)} ${esc(UNIT(u))}`).join(', ')}</span>` : ''}
+        ${more ? '<span class="sp"></span><button class="link" id="movmore">Shfaq 500 të tjera</button>' : ''}</div>`
+      : '<div class="empty"><b>Nuk u gjet asnjë lëvizje</b>Provoni një kërkim ose lloj tjetër.</div>';
+    $('#movmore')?.addEventListener('click', loadMore);
+  };
+  const query = () => new URLSearchParams({ q: state.movQ, kind: state.movKind, ...(state.movProduct ? { product_id: state.movProduct.id } : {}) });
   const load = async () => {
-    const qs = new URLSearchParams({ q: state.movQ, kind: state.movKind, ...(state.movProduct ? { product_id: state.movProduct.id } : {}) });
-    $('#mexp').href = '/api/export/movements.csv?' + qs;
-    const rows = await api('/movements?limit=500&' + qs);
-    $('#movtable').innerHTML = rows.length ? `<table class="cards"><thead>${movHead()}</thead><tbody>${movRows(rows)}</tbody></table>
-      <div class="gridfoot"><span>${rows.length === 500 ? 'Shfaqen 500 lëvizjet e fundit. Kërkoni ose filtroni për t\'i ngushtuar.' : `${rows.length} lëvizje`}</span></div>` : '<div class="empty"><b>Nuk u gjet asnjë lëvizje</b>Provoni një kërkim ose lloj tjetër.</div>';
+    $('#mexp').href = '/api/export/movements.csv?' + query();
+    rows = await api(`/movements?limit=${PAGE}&` + query());
+    more = rows.length === PAGE;
+    render();
+  };
+  const loadMore = async e => {
+    e.target.disabled = true;
+    const next = await api(`/movements?limit=${PAGE}&before_id=${rows[rows.length - 1].id}&` + query());
+    rows = rows.concat(next); more = next.length === PAGE;
+    render();
   };
   $('#clrprod')?.addEventListener('click', () => { state.movProduct = null; show(); });
   let timer; $('#mq').oninput = e => { state.movQ = e.target.value; clearTimeout(timer); timer = setTimeout(load, 250); };
@@ -1686,10 +1755,11 @@ function printPO(po) {
 
 /* ---------- suppliers ---------- */
 async function viewSuppliers() {
+  state.rowOpen = id => supplierDialog(+id);
   const list = await loadSuppliers();
   $('#view').innerHTML = phead('Furnitorët', 'Nga kush blini dhe sa shpejt dorëzojnë realisht', isAdmin() ? `<button class="btn primary" onclick="supplierDialog()">${icon('plus')}Furnitor i ri</button>` : '') + `
     <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Furnitori</th><th>Kontakti</th><th class="num">Koha e planifikuar</th><th class="num">Koha reale</th><th class="num">Porosi të hapura</th><th></th></tr></thead><tbody>
-      ${list.map(s => `<tr class="${s.active ? '' : 'dim'}"><td><span class="strong">${esc(s.name)}</span>${s.active ? '' : ' <span class="pill off">Joaktiv</span>'}${s.note ? `<div class="sub">${esc(s.note)}</div>` : ''}</td>
+      ${list.map(s => `<tr class="${s.active ? '' : 'dim'}" ${isAdmin() ? `data-open="${s.id}"` : ''}><td><span class="strong">${esc(s.name)}</span>${s.active ? '' : ' <span class="pill off">Joaktiv</span>'}${s.note ? `<div class="sub">${esc(s.note)}</div>` : ''}</td>
         <td data-label="Kontakti" class="small">${[s.contact, s.phone, s.email].filter(Boolean).map(esc).join(' · ') || '—'}</td>
         <td data-label="Koha e planifikuar" class="num">${s.lead_days != null ? days(s.lead_days) : '—'}</td>
         <td data-label="Koha reale" class="num" title="Nga data e porosisë deri te pranimi i plotë">${s.actual_lead_days != null ? `${days(Math.round(s.actual_lead_days))}<div class="sub">${s.deliveries} ${s.deliveries === 1 ? 'porosi' : 'porosi'}, më e gjata ${days(s.actual_lead_max)}</div>` : '—'}</td>
@@ -1769,7 +1839,7 @@ async function traceDialog(lot) {
     ${canMove() ? `<div class="two" style="margin-top:8px"><div class="field"><label>Shto PDF ose foto (deri 10 MB)</label><input type="file" id="certfile" accept="application/pdf,image/jpeg,image/png,image/webp"></div>
       <div class="field"><label>Shënim (opsional)</label><input id="certnote" placeholder="p.sh. çertifikata e furnitorit"></div></div>
       <div class="hint" id="certmsg"></div>` : ''}
-    ${t.movements.length ? `<details class="how"><summary>Të gjitha lëvizjet (${t.movements.length})</summary><div class="tablewrap"><table class="cards"><tbody>${t.movements.map(m => `<tr>
+    ${t.movements.length ? `<details class="how"><summary>${t.movements_total > t.movements.length ? `${t.movements.length} lëvizjet e fundit nga ${t.movements_total}` : `Të gjitha lëvizjet (${t.movements.length})`}</summary><div class="tablewrap"><table class="cards"><tbody>${t.movements.map(m => `<tr>
       <td data-label="Kur" class="small muted">${esc(when(m.created_at))}</td><td>${kindCell(m)}</td><td data-label="Artikulli"><span class="sku">${esc(m.sku)}</span></td>
       <td data-label="Sasia" class="num"><span class="qty ${kindClass(m)}">${signed(m.qty)}</span></td><td data-label="Lokacioni">${esc(m.location)}</td>
       <td data-label="Referenca" class="small">${esc(m.reference)}${m.customer ? ' · ' + esc(m.customer) : ''}</td><td data-label="Nga" class="small">${esc(m.operator)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
@@ -1894,6 +1964,7 @@ function productLabelsPicker() {
 /* ---------- count plan and approvals ---------- */
 state.planAll = false;
 async function viewCounting() {
+  state.rowOpen = id => movementDialog('ADJUST', +id);
   const [plan, pend] = await Promise.all([api('/stocktake/plan'), api('/stocktake/pending')]);
   const list = state.planAll ? plan.items : plan.items.filter(r => r.overdue_days >= 0);
   $('#view').innerHTML = phead('Plani i numërimit', `${plan.due} artikuj për t'u numëruar`, canMove() ? `<button class="btn primary" onclick="movementDialog('ADJUST')">${icon('clip')}Numërim i ri</button>` : '') + `
@@ -1904,7 +1975,7 @@ async function viewCounting() {
         <td class="rowacts">${isAdmin() ? `<button class="link" data-appr="${c.id}">Mirato</button><button class="link" data-rej="${c.id}">Refuzo</button>` : '<span class="muted small">te administratori</span>'}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
     <div class="filters"><div class="seg" role="group"><button data-pa="0" class="${!state.planAll ? 'on' : ''}">Për t'u numëruar (${plan.due})</button><button data-pa="1" class="${state.planAll ? 'on' : ''}">Të gjithë (${plan.items.length})</button></div></div>
     <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th>Klasa</th><th>Numërimi i fundit</th><th>Radha</th><th class="num">Në stok</th><th>Lokacionet</th><th></th></tr></thead><tbody>
-      ${list.map(r => `<tr><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td><td data-label="Klasa"><span class="tag">${r.abc || '–'}</span> <span class="muted small">çdo ${r.every_days} ditë</span></td>
+      ${list.map(r => `<tr ${canMove() ? `data-open="${r.id}"` : ''}><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td><td data-label="Klasa"><span class="tag">${r.abc || '–'}</span> <span class="muted small">çdo ${r.every_days} ditë</span></td>
         <td data-label="Numërimi i fundit">${r.last_count ? dmy(r.last_count) : '<span class="muted">asnjëherë</span>'}</td>
         <td data-label="Radha" class="${r.overdue_days > 0 ? 'late' : ''}">${r.overdue_days > 0 ? `vonë ${days(r.overdue_days)}` : r.overdue_days === 0 ? 'sot' : `më ${dmy(r.due)}`}${r.pending ? ' <span class="tag">pret miratim</span>' : ''}</td>
         <td data-label="Në stok" class="num">${blindQty(r)}</td><td data-label="Lokacionet" class="small">${r.locations.map(esc).join(', ')}</td>
@@ -1984,6 +2055,7 @@ async function viewSettings() {
       <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn" href="/api/prodata/pending.csv">${icon('download')}Shkarko CSV</a><button class="btn" id="pdmark" ${d.prodata_pending ? '' : 'disabled'}>Shëno të gjitha si të futura</button></div></section>
     <section class="panel"><div class="ph"><h2>Monitorimi</h2></div>
       <dl class="kv"><dt>Sentry (gabimet)</dt><dd>${status(d.sentry)}</dd><dt>Kopja jashtë serverit</dt><dd>${status(d.offsite)}</dd><dt>Kontrolli i shëndetit</dt><dd><code>/healthz</code></dd></dl>
+      <div id="balbox" class="small" style="margin:8px 0"></div>
       <p class="muted small">Sentry: vendosni <code>SENTRY_DSN</code> dhe instaloni <code>sentry-sdk[flask]</code>. Railway e kontrollon <code>/healthz</code> pas çdo publikimi (railway.json).</p></section>
   </div>`;
   const save = async body => { try { await api('/admin/settings', { method: 'PUT', body }); toast('Cilësimet u ruajtën'); state.baseAt = 0; await loadBase(true); } catch (e) { toast(e.message); } };
@@ -2001,6 +2073,15 @@ async function viewSettings() {
     dlg.innerHTML = `<form method="dialog"><h2>${esc(r.subject)}</h2><pre class="report">${esc(r.text)}</pre><div class="actions"><button class="btn primary">Mbyll</button></div></form>`;
     wideDialog(); dlg.showModal();
   };
+  const bal = async () => {
+    const b = await api('/admin/balances'), l = b.last;
+    $('#balbox').innerHTML = `<dl class="kv"><dt>Totalet e stokut</dt><dd>${l ? (l.ok ? `<span class="pill ok">Përputhen me historikun</span>` : `<span class="pill out">${l.differences} diferenca${l.rebuilt ? ', u rillogaritën' : ''}</span>`) + ` <span class="muted">${esc(when(l.at))}</span>` : '<span class="muted">Ende pa kontroll (bëhet çdo natë)</span>'}</dd>
+      <dt>Kërkesa të ngadalta, 24 orë</dt><dd>${b.slow_requests_24h}</dd></dl>
+      <button type="button" class="btn" id="balchk">Kontrollo tani</button> <button type="button" class="btn" id="balreb">Rillogarit nga historiku</button>`;
+    const act = a => async e => { e.target.disabled = true; try { const r = await api('/admin/balances/' + a, { method: 'POST', body: {} }); toast(r.ok ? 'Totalet përputhen me historikun' : `${r.differences} diferenca, u rillogaritën`); bal(); } catch (ex) { toast(ex.message); } };
+    $('#balchk').onclick = act('check'); $('#balreb').onclick = act('rebuild');
+  };
+  bal();
   $('#pdmark').onclick = async () => {
     const last = (await api('/movements?limit=1'))[0];
     if (!last || !confirm(`Të shënohen si të futura në Prodata të gjitha lëvizjet deri te #${last.id}? Bëjeni pasi t'i keni futur.`)) return;
@@ -2047,6 +2128,7 @@ const marginOf = (price, cost) => !price || cost == null ? null : Math.round((pr
 state.costFilter = 'all';
 
 async function viewCosting() {
+  state.rowOpen = id => normDialog(+id);
   const [d, pend] = await Promise.all([api('/costing'), api('/costing/pending')]), s = d.summary, tol = d.tolerance_pct;
   const filt = { all: () => true, none: r => !r.norm_id, off: r => r.off || r.drifted, pending: r => r.pending_norm }[state.costFilter];
   const list = d.products.filter(filt);
@@ -2065,7 +2147,7 @@ async function viewCosting() {
         <td class="rowacts"><button class="link" onclick="normDialog(${n.product_id})">${isAdmin() ? 'Shqyrto' : 'Shiko'}</button></td></tr>`).join('')}</tbody></table></div></section>` : ''}
     <div class="filters"><div class="seg" role="group">${[['all', 'Të gjithë'], ['none', 'Pa normë'], ['off', 'Larg standardit'], ['pending', 'Presin miratim']].map(([k, l]) => `<button data-cf="${k}" class="${state.costFilter === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th class="num">Standarde</th><th class="num">Sipas normës sot</th><th class="num">Kostoja reale</th><th class="num">Çmimi i shitjes</th><th>Norma</th><th></th></tr></thead><tbody>
-      ${list.map(r => `<tr><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
+      ${list.map(r => `<tr data-open="${r.id}"><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
         <td data-label="Standarde" class="num strong">${ucost(r.standard_cost, r.unit)}</td>
         <td data-label="Sipas normës sot" class="num">${ucost(r.today_cost, r.unit)}<div class="sub">${pctPill(r.drift_pct, tol)}</div></td>
         <td data-label="Kostoja reale" class="num" title="Mesatarja e çmimeve të blerjes / pranimit">${ucost(r.actual_cost, r.unit)}<div class="sub">${pctPill(r.variance_pct, tol)}</div></td>
@@ -2156,6 +2238,7 @@ async function viewPricelist() {
   state.plCat ??= '';
   const list = d.products.filter(r => !state.plCat || r.category === state.plCat);
   const basis = r => r.standard_cost ?? r.actual_cost;
+  state.rowOpen = id => priceDialog(d.products.find(r => r.id === +id));
   $('#view').innerHTML = phead('Lista e çmimeve', 'Çmimet e shitjes nga kostoja standarde dhe marzha', (canPropose() ? `<button class="btn primary" id="plmargin">${icon('plus')}Propozo nga marzha</button>` : '') + ` <a class="btn" href="/api/export/pricelist.csv">${icon('download')}Shkarko listën (CSV)</a>`) + `
     ${pend.prices.length ? `<section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Çmime që presin miratim (${pend.prices.length})</h2>
         ${isAdmin() ? '<div style="display:flex;gap:10px"><button class="link" id="plall">Zgjidh të gjitha</button><button class="link" data-pd="approve">Mirato të zgjedhurat</button><button class="link" data-pd="reject">Refuzo të zgjedhurat</button></div>' : ''}</div>
@@ -2165,7 +2248,7 @@ async function viewPricelist() {
         <td data-label="Marzha" class="num">${x.margin_pct != null ? fmt(x.margin_pct) + '%' : '—'}</td><td data-label="Nga" class="small">${esc(x.proposed_by)}, ${esc(when(x.proposed_at))}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
     <div class="filters"><label class="check">Kategoria <select id="plcat"><option value="">Të gjitha</option>${cats.map(c => `<option ${state.plCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
     <section class="panel tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th class="num">Kostoja</th><th class="num">Çmimi i shitjes</th><th class="num">Marzha</th><th>Pret miratim</th><th></th></tr></thead><tbody>
-      ${list.map(r => `<tr><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
+      ${list.map(r => `<tr ${canPropose() ? `data-open="${r.id}"` : ''}><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
         <td data-label="Kostoja" class="num">${ucost(basis(r), r.unit)}<div class="sub">${r.standard_cost != null ? 'standarde' : r.actual_cost != null ? 'reale, pa normë' : ''}</div></td>
         <td data-label="Çmimi i shitjes" class="num strong">${ucost(r.sell_price, r.unit)}</td>
         <td data-label="Marzha" class="num ${r.margin_pct != null && r.margin_pct < 10 ? 'late' : ''}">${r.margin_pct != null ? fmt(r.margin_pct) + '%' : '—'}</td>
@@ -2348,6 +2431,124 @@ async function printCatalog(list, opts, cols, group, landscape) {
     </body></html>`);
   w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
 }
+
+/* ---------- tables: every table a page draws gets sorting, hidden empty columns, a toolbar (filter, columns,
+   compact rows) when long, and keyboard / click opening of rows that have something to open ---------- */
+const TBL_TOOLS_FROM = 15;                                // rows before a table gets its toolbar
+const tblPrefs = store.get('vinex.tables', {});           // per table: columns the person hid
+if (store.get('vinex.compact', false)) document.body.classList.add('compact');
+const cellText = td => (td?.textContent || '').trim();
+function sortValue(td) {
+  if (!td) return '';
+  const d = td.dataset.sort;
+  if (d !== undefined) { const n = Number(d); return d !== '' && !isNaN(n) ? n : d.toLowerCase(); }
+  const t = cellText(td);
+  const m = t.replace(/−/g, '-').match(/^[+-]?\d[\d.]*(,\d+)?/);          // Albanian numbers: 1.234,56 € / 12,5 kg / −40
+  if (m) { const n = Number(m[0].replace(/\./g, '').replace(',', '.')); if (!isNaN(n)) return n; }
+  return t.toLowerCase();
+}
+function setCol(table, i, on) {
+  [...table.rows].forEach(r => { const c = r.cells[i]; if (c && c.colSpan === 1) c.classList.toggle('col-off', !on); });
+}
+function enhanceTables(root = $('#view')) {
+  $$('table', root).forEach((table, idx) => {
+    if (table.dataset.enhanced) return;
+    table.dataset.enhanced = '1';
+    const head = table.tHead?.rows[0], body = table.tBodies[0];
+    if (!head || !body || table.closest('dialog')) return;
+    const key = `${state.tab}:${table.dataset.key || idx}`;
+    const ths = [...head.cells];
+    const rows = () => [...body.rows];
+    const grouped = rows().some(r => [...r.cells].some(c => c.colSpan > 1));
+    // columns empty in every row are left out (never the actions column)
+    if (!grouped && rows().length) ths.forEach((th, i) => {
+      if (th.dataset.nosort !== undefined || !cellText(th)) return;
+      if (rows().every(r => { const c = r.cells[i]; return !c || (!cellText(c) && !c.querySelector('svg,img,input,button,.gauge')); })) setCol(table, i, false);
+    });
+    (tblPrefs[key]?.hide || []).forEach(i => setCol(table, i, false));
+    // sorting by any column (a table that sorts itself, like the stock list, is left as it is)
+    const sortBy = (i, dir) => {
+      const cur = state.tblSort?.[key];
+      const first = sortValue(rows()[0]?.cells[i]);
+      dir = dir ?? (cur && cur.i === i ? -cur.dir : (typeof first === 'number' ? -1 : 1));   // numbers: biggest first
+      (state.tblSort ??= {})[key] = { i, dir };
+      rows().map((r, n) => [r, sortValue(r.cells[i]), n]).sort((a, b) => {
+        const x = a[1], y = b[1];
+        if (x === '' && y !== '') return 1;
+        if (y === '' && x !== '') return -1;                                                 // empty cells last
+        const c = typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), 'sq', { numeric: true });
+        return c * dir || a[2] - b[2];
+      }).forEach(([r]) => body.appendChild(r));
+      ths.forEach((th, j) => {
+        if (!th.classList.contains('tsort')) return;
+        if (j === i) th.setAttribute('aria-sort', dir > 0 ? 'ascending' : 'descending'); else th.removeAttribute('aria-sort');
+        th.querySelector('.arr').textContent = j === i ? (dir > 0 ? '▲' : '▼') : '↕';
+      });
+    };
+    if (!grouped && !head.querySelector('.sortable')) {
+      ths.forEach((th, i) => {
+        if (th.dataset.nosort !== undefined || !cellText(th)) return;
+        th.classList.add('tsort');
+        th.innerHTML = `<button type="button" title="Rendit sipas kësaj kolone">${th.innerHTML}<span class="arr" aria-hidden="true">↕</span></button>`;
+        th.firstChild.onclick = () => sortBy(i);
+      });
+      const saved = state.tblSort?.[key];
+      if (saved && ths[saved.i]?.classList.contains('tsort')) sortBy(saved.i, saved.dir);
+    }
+    // toolbar on long tables: filter (when the page has no search of its own), columns, compact rows
+    const wrap = table.closest('.tablewrap') || table.parentElement;
+    if (wrap.previousElementSibling?.classList.contains('ttools')) wrap.previousElementSibling.remove();
+    if (rows().length >= TBL_TOOLS_FROM) {
+      const bar = document.createElement('div');
+      bar.className = 'ttools';
+      const ownSearch = !!$('#view .filters .search');
+      bar.innerHTML = `${ownSearch ? '' : `<span class="tf">${icon('search')}<input type="search" placeholder="Filtro tabelën" aria-label="Filtro tabelën"></span>`}
+        <span class="cnt"></span><span class="sp"></span>
+        ${grouped ? '' : `<details class="dd cols"><summary>Kolonat</summary><div class="menu">${ths.map((th, i) => cellText(th)
+          ? `<label><input type="checkbox" data-col="${i}" ${th.classList.contains('col-off') ? '' : 'checked'}> ${esc(cellText(th).replace(/[↕▲▼]$/, ''))}</label>` : '').join('')}</div></details>`}
+        <label class="compact" title="Një rresht për artikull, më shumë rreshta në ekran"><input type="checkbox" ${document.body.classList.contains('compact') ? 'checked' : ''}> Kompakt</label>`;
+      wrap.parentElement.insertBefore(bar, wrap);
+      const count = () => {
+        const all = rows().filter(r => r.cells[0]?.colSpan === 1), shown = all.filter(r => !r.hidden);
+        $('.cnt', bar).textContent = shown.length === all.length ? `${all.length} rreshta` : `${shown.length} nga ${all.length} rreshta`;
+      };
+      const f = $('.tf input', bar);
+      if (f) f.oninput = () => { const q = f.value.trim().toLowerCase(); rows().forEach(r => { r.hidden = !!q && !r.textContent.toLowerCase().includes(q); }); count(); };
+      $$('[data-col]', bar).forEach(c => c.onchange = () => {
+        const i = +c.dataset.col;
+        setCol(table, i, c.checked);
+        const p = tblPrefs[key] ??= { hide: [] };
+        p.hide = p.hide.filter(x => x !== i);
+        if (!c.checked) p.hide.push(i);
+        store.set('vinex.tables', tblPrefs);
+      });
+      $('.compact input', bar).onchange = e => {
+        document.body.classList.toggle('compact', e.target.checked);
+        store.set('vinex.compact', e.target.checked);
+        $$('.ttools .compact input').forEach(x => { x.checked = e.target.checked; });
+      };
+      count();
+    }
+    // rows that open something: click anywhere on the row, or Enter; arrow keys move between rows
+    rows().forEach(r => { if (r.dataset.open !== undefined) r.tabIndex = 0; });
+    body.addEventListener('click', e => {
+      const r = e.target.closest('tr[data-open]');
+      if (r && !e.target.closest('a,button,input,select,summary,details,label')) state.rowOpen?.(r.dataset.open);
+    });
+    body.addEventListener('keydown', e => {
+      const r = e.target.closest('tr[data-open]');
+      if (!r || e.target !== r) return;
+      if (e.key === 'Enter') { e.preventDefault(); state.rowOpen?.(r.dataset.open); }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        let n = r;
+        do { n = e.key === 'ArrowDown' ? n.nextElementSibling : n.previousElementSibling; } while (n && (n.hidden || n.dataset.open === undefined));
+        n?.focus();
+      }
+    });
+  });
+}
+new MutationObserver(() => enhanceTables()).observe($('#view'), { childList: true, subtree: true });
 
 const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,

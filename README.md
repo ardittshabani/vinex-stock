@@ -12,6 +12,8 @@ Web app for tracking stock of fasteners and raw material. Use it on a PC, or hos
 
 Other devices on the same Wi-Fi/LAN: start with `set VINEX_HOST=0.0.0.0` and open `http://<this-PC-address>:5000`. Everyone needs a login, but the connection is plain HTTP – fine inside the factory network, not over the internet.
 
+**HTTPS on the factory network** (phone cameras only scan on https): the simplest way is [Tailscale](https://tailscale.com) (free for small teams). Install it on the PC and on the phones, turn on HTTPS in the Tailscale admin page, then run `tailscale serve --bg 5000` on the PC. Phones open `https://<pc-name>.<tailnet>.ts.net` with a valid certificate. Alternatively set `VINEX_TLS_CERT` and `VINEX_TLS_KEY` to a certificate and key the phones trust.
+
 ## Run it on Railway
 
 1. Connect the GitHub repo to a Railway service. The `Procfile` starts it with gunicorn.
@@ -28,6 +30,9 @@ Other devices on the same Wi-Fi/LAN: start with `set VINEX_HOST=0.0.0.0` and ope
 4. Keep **one instance** (SQLite is a single file).
 5. Optional: set the health-check path to `/healthz`.
 6. Backups run by themselves once a day into `/data/backups` (on the volume). Optional variables: `VINEX_BACKUP_HOURS` (default `24`, `0` turns it off), `VINEX_BACKUP_KEEP` (default `14`), `VINEX_BACKUP_DIR`.
+7. **Off-site copy (recommended)** – create a bucket at Cloudflare R2 (free up to 10 GB) or Backblaze B2 with an access key, then set `VINEX_BACKUP_S3_URL` (bucket address, e.g. `https://<account-id>.r2.cloudflarestorage.com/vinex-backups`), `VINEX_BACKUP_S3_KEY`, `VINEX_BACKUP_S3_SECRET` and, for B2 / AWS, `VINEX_BACKUP_S3_REGION`. Every backup is then uploaded there too; add a lifecycle rule on the bucket to delete copies after e.g. 90 days.
+8. **Alerts (optional)** – email: `VINEX_SMTP_HOST`, `VINEX_SMTP_PORT` (587 or 465), `VINEX_SMTP_USER`, `VINEX_SMTP_PASSWORD`, `VINEX_SMTP_FROM`, `VINEX_ALERT_EMAILS` (comma separated). Telegram: create a bot with @BotFather, then `VINEX_TELEGRAM_TOKEN` and `VINEX_TELEGRAM_CHAT`. What is sent, and when, is set in *Cilësimet*.
+9. **Error tracking (optional)** – `SENTRY_DSN`, with `sentry-sdk[flask]` added to `requirements.txt`. `railway.json` already makes Railway check `/healthz` after every deploy and restart the app if it crashes.
 
 Locked out? Set `VINEX_ADMIN_PASSWORD` to a new password and `VINEX_ADMIN_RESET=1`, redeploy, sign in, then **remove `VINEX_ADMIN_RESET`**.
 
@@ -53,6 +58,16 @@ Every movement records the signed-in user. Passwords are hashed; 5 wrong attempt
 - **Delete a product** (admin) – Products → Edit → Delete. A product with no movements is removed straight away. If it has movements you are asked a second time, and deleting it then also permanently deletes its movements and stocktake counts. A product that is the raw material of another product can't be deleted until that link is cleared. To keep the history, untick *Active* instead.
 - **Reverse a movement** (admin) – books an opposite entry instead of deleting; both legs of a transfer are reversed, and it is refused if it would make stock negative.
 - **Insights** (data science, from the movement history) – demand per day with a 4-week trend, days of stock left and expected stock-out date, reorder point with safety stock (95% service level, adjustable supplier lead time), suggested order quantity, 30-day forecast (exponential smoothing), ABC (usage value) and XYZ (demand variability) classes, slow-moving stock, unusual movements (outlier issues, large stocktake losses), and raw material needed: link a finished product to its wire rod with the kg per 1,000 pcs (Products → Edit → Made from, or the `material_sku` / `material_per_1000` CSV columns) and Insights shows how much material production needs now and per 30 days, how long it lasts, and what to order. A second view, *Value and turnover*, shows stock value by month and category, inventory turnover and days of inventory per category and product (CSV download). The **Analytics** section adds an overview with period comparison, a product deep-dive with forecast, warehouse activity and stocktake accuracy (`analytics.py`, endpoints under `/api/analytics/`). See `ROADMAP.md` for what comes next. Downloadable as CSV. Logic in `insights.py`, standard library only.
+- **Barcode scanners** – any USB or Bluetooth scanner works: it types like a keyboard. Scan anywhere on the page (not inside a field) and the product opens; an unknown code offers an admin a new product with that barcode filled in. In the movement form, scan into the product field. Phone cameras scan too (needs https).
+- **Labels** – print QR labels for products (the QR holds the barcode, else the SKU), lots / heat numbers and locations, on A4 sheets (3 × 8, 70 × 37 mm) or a label printer (100 × 50 or 57 × 32 mm). Scanning a lot label fills product and lot; a location label picks the location.
+- **Cost of goods received** – a receipt can carry the price paid (purchase-order receipts always do). The product's cost becomes a moving weighted average, every change is kept, and stock value by month uses the cost of that month.
+- **Oldest lot first** – issuing and transferring suggest the oldest lot at that location and warn when a newer one is picked. Pieces can be counted by weighing (kg on the scale ÷ weight of 1,000 pieces).
+- **Customers** – an issue can name the customer (new ones are added as you type). *Analytics → Klientët* shows demand per customer against the previous period and flags customers who take 30% or more less.
+- **Stocktake control** – a count plan from the ABC classes (A every 30 days, B 90, C 180, others yearly); optional blind counts; staff counts that lose more than a set value or % wait for an admin's approval (*Plani i numërimit*).
+- **Traceability** – click any lot to see where it came from (supplier, order), where it went (customers) and what is left where, across all products with that lot / heat number; attach mill certificates (EN 10204 3.1, PDF or photo).
+- **Alerts and weekly report** – by email and/or Telegram: products that newly fell below minimum, late purchase orders, large stocktake losses, pending approvals, a missing or failed backup, server errors; a Monday summary for management.
+- **Change log** (admin) – who changed products, prices, users, locations, suppliers, orders, settings and certificates.
+- **Prodata bridge** – until the API is connected, *Cilësimet* exports the movements not yet entered in Prodata and marks them entered.
 - **Purchase orders** (*Blerjet*) – suppliers with contact details and their usual lead time; purchase orders numbered `PO-2026-0001`, built by hand or in one click from the reorder advice (*Nga këshillat e riporositjes*). Draft → sent → partly received → received; an order that will not be completed can be closed, one with nothing received cancelled. Staff receive goods against the order (quantity that really arrived, lot / heat number, delivery note), which books normal receipts with the PO number as reference; reversing such a receipt reopens the order. Quantities still on order show on the Stock list and are counted by the reorder advice, so an item is not suggested twice. The supplier page shows the lead time each supplier really delivers in. Orders print for sending to the supplier.
 - **No double bookings** – every save carries a one-time id; a double tap or a retry after a dropped connection is booked once. Save buttons are locked while saving.
 - **Backups** (admin, *Kopjet rezervë*) – automatic daily copy of the whole database (kept 14), *Back up now*, and download of any copy or of the live database. The copies sit on the same disk as the database, so download one every week and keep it elsewhere. Restore: stop the app, put the backup (unzipped) in place of `stock.db`, delete `stock.db-wal` / `stock.db-shm`, start the app.
@@ -67,14 +82,16 @@ Quantities are never edited directly: each is the sum of an append-only movement
 |---|---|
 | `app.py` | Flask server, API, SQLite database |
 | `auth.py` | Login, roles, user management |
-| `backup.py` | Automatic and manual database backups |
+| `backup.py` | Automatic and manual database backups, off-site upload |
+| `notify.py` | Email / Telegram alerts and the weekly report |
+| `railway.json` | Railway health check and restart policy |
 | `static/index.html` | The whole UI (no build step), works on phone screens |
 | `insights.py` | Analytics behind the Insights page |
 | `prodata.py` | Placeholder for the Prodata integration |
 | `seed_demo.py` | Demo data |
 | `test_app.py` | `python -m unittest test_app -v` |
 | `Procfile` | Start command for Railway |
-| `static/vendor/` | html5-qrcode (Apache-2.0) for scanning, loaded only when you tap Scan; IBM Plex Sans (OFL) |
+| `static/vendor/` | html5-qrcode (Apache-2.0) for scanning, loaded only when you tap Scan; qrcode-generator (MIT) for labels; IBM Plex Sans (OFL) |
 
 ## Language
 

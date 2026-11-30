@@ -18,16 +18,15 @@ Built one at a time. Each item lands on the Insights page unless noted.
 
 - [x] **Purchase orders and suppliers**: orders from the reorder advice, receiving against the order, on-order quantities in the advice, real supplier lead time
 - [x] **Daily backups** and no double bookings from phones
+- [x] Receipt costs (moving average, cost history), supplier lead time in the advice, customers and demand per customer, weekly report and alerts, lot traceability with certificates, count plan and approvals, labels, USB scanners, change log
 
 ## Next
 - [ ] **Seasonal forecast**: add yearly seasonality (Holt-Winters) once there are two years of history
-- [ ] **Weekly report for management**: Monday summary of what to order, what ran low, unusual movements and stock value
-- [ ] **Heat number traceability**: from a lot, back to the wire-rod heat number and forward to every delivery from the same heat
+- [ ] **Heat traceability through production**: link each finished-goods lot to the wire-rod heat it was made from (needs production orders)
 - [ ] **Products used together**: which items are issued on the same reference (bolt + nut + washer kits)
-- [ ] **Supplier lead-time learning, step 2**: use each supplier's real lead time (now shown on the Suppliers page) in the reorder advice per product
 
 ## Later (needs more data or other systems)
 - [ ] Production link: book finished goods from machine data (MQTT / InfluxDB), planned vs actual output
-- [ ] Demand by customer and early warning on dropping orders (Prodata sales orders)
+- [ ] Customer orders from Prodata (customers and their demand are already tracked from issues)
 - [ ] Price and margin analysis: steel cost per kg vs selling price per product (Prodata)
 - [ ] Optimal minimum / maximum levels by simulation (holding cost vs stock-out cost)

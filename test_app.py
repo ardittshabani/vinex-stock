@@ -1324,3 +1324,66 @@ class CostingTests(unittest.TestCase):
             db.close()
         finally:
             stock.DB_PATH = old_path
+
+
+class ProductExportTests(unittest.TestCase):
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("INSERT INTO locations(name) VALUES ('Main')")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.c.post("/api/suppliers", json={"name": "Çeliku"})
+        self.c.post("/api/products", json={"sku": "RM-1", "name": "Wire rod", "unit": "kg", "unit_cost": 0.8, "category": "Raw"})
+        self.c.post("/api/products", json={"sku": "HB-1", "name": "Bolt, M8 \"zinc\"", "unit": "pcs", "kg_per_1000": 19.6, "min_stock": 500,
+                                           "unit_cost": 0.045, "category": "Bolts", "spec": "DIN 933", "barcode": "3830001", "prodata_code": "P-1",
+                                           "material_sku": "RM-1", "material_per_1000": 21})
+        sid = self.c.get("/api/suppliers").get_json()[0]["id"]
+        hb = next(p for p in self.c.get("/api/products").get_json() if p["sku"] == "HB-1")
+        self.c.put(f"/api/products/{hb['id']}", json={**hb, "supplier_id": sid})
+        self.c.post("/api/products", json={"sku": "=OLD", "name": "Old item", "category": "Bolts"})
+        old = next(p for p in self.c.get("/api/products").get_json() if p["sku"] == "=OLD")
+        self.c.put(f"/api/products/{old['id']}", json={**old, "active": False})
+        self.c.post("/api/movements", json={"kind": "IN", "product_id": hb["id"], "location_id": self.c.get("/api/locations").get_json()[0]["id"], "qty": 1200})
+
+    def test_csv_round_trip(self):
+        body = self.c.get("/api/export/products.csv").get_data(as_text=True)
+        lines = body.lstrip("﻿").splitlines()
+        self.assertEqual(lines[0], ",".join(stock.CATALOG_CSV))
+        self.assertEqual(len(lines), 3)                                   # inactive left out by default
+        self.assertIn("1200", body)
+        before = {p["sku"]: p for p in self.c.get("/api/products").get_json()}
+        db = stock.connect()
+        db.execute("UPDATE products SET name='changed', unit_cost=9, material_id=NULL, supplier_id=NULL")
+        db.close()
+        r = self.c.post("/api/import/products", json={"csv": body})
+        self.assertEqual(r.get_json(), {"created": 0, "updated": 2})
+        after = {p["sku"]: p for p in self.c.get("/api/products").get_json()}
+        for sku in before:
+            for f in ("name", "category", "spec", "unit", "kg_per_1000", "min_stock", "unit_cost", "barcode", "prodata_code",
+                      "material_id", "material_per_1000", "supplier_id"):
+                self.assertEqual(after[sku][f], before[sku][f], (sku, f))
+
+    def test_filters_and_formula_safety(self):
+        all_ = self.c.get("/api/export/products.csv?all=1").get_data(as_text=True)
+        self.assertIn("'=OLD", all_)                                      # inactive included, formula neutralised
+        bolts = self.c.get("/api/export/products.csv?category=Bolts").get_data(as_text=True).strip().splitlines()
+        self.assertEqual(len(bolts), 2)
+        q = self.c.get("/api/export/products.csv?q=3830001").get_data(as_text=True).strip().splitlines()
+        self.assertEqual(len(q), 2)
+
+    def test_xlsx(self):
+        import io, zipfile, xml.dom.minidom
+        r = self.c.get("/api/export/products.xlsx?all=1")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("spreadsheetml", r.mimetype)
+        z = zipfile.ZipFile(io.BytesIO(r.get_data()))
+        for name in z.namelist():
+            xml.dom.minidom.parseString(z.read(name))                     # every part is well-formed XML
+        sheet = z.read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn("Bolt, M8 &quot;zinc&quot;", sheet.replace('"zinc"', "&quot;zinc&quot;"))
+        self.assertIn("<v>1200.0</v>", sheet)                             # numbers stay numbers
+        self.assertIn('<t xml:space="preserve">=OLD</t>', sheet)          # text, never a formula
+        self.assertIn('<autoFilter ref="A1:Q4"/>', sheet)

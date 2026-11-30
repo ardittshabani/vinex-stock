@@ -1018,7 +1018,7 @@ async function viewProducts() {
   await loadSuppliers();
   $('#view').innerHTML = phead('Artikujt', `${state.products.length} në katalog`, (isAdmin() ? `<button class="btn primary" onclick="productDialog()">${icon('plus')}Artikull i ri</button>
       ${moreMenu(`<button onclick="importDialog('products')">Importo artikujt (CSV)</button><button onclick="importDialog('opening-stock')">Importo stokun fillestar (CSV)</button>`)}` : '')
-      + ` <button class="btn" onclick="productLabelsPicker()">${icon('products')}Printo etiketa</button>`) + `
+      + ` <button class="btn" onclick="catalogDialog()">${icon('download')}Eksporto / Printo</button> <button class="btn" onclick="productLabelsPicker()">${icon('products')}Printo etiketa</button>`) + `
     <section class="panel tablewrap">${state.products.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th>Kategoria</th><th>Specifikimi</th><th>Njësia</th><th class="num">Pesha / 1.000 copë</th><th class="num">Minimumi</th><th class="num">Kosto/njësi</th><th>Barkodi</th><th>Kodi Prodata</th><th></th></tr></thead><tbody>${state.products.map(p => `
       <tr><td><div class="sku">${esc(p.sku)} ${p.active ? '' : '<span class="pill off">Joaktiv</span>'}</div><div class="sub">${esc(p.name)}</div>${p.supplier_id ? `<div class="sub">${icon('truck', 'i sm')} ${esc((state.suppliers || []).find(s => s.id === p.supplier_id)?.name || '')}</div>` : ''}${p.material_id ? `<div class="sub">Prodhohet nga ${esc(state.products.find(x => x.id === p.material_id)?.sku || '')}, ${fmt(p.material_per_1000)} ${esc(UNIT(state.products.find(x => x.id === p.material_id)?.unit))} për 1.000</div>` : ''}</td><td data-label="Kategoria">${esc(p.category)}</td><td data-label="Specifikimi" class="small">${esc(p.spec)}</td><td data-label="Njësia">${esc(UNIT(p.unit))}</td><td data-label="Pesha / 1.000 copë" class="num">${p.kg_per_1000 ? fmt(p.kg_per_1000) + ' kg' : ''}</td>
       <td data-label="Minimumi" class="num">${fmt(p.min_stock)}</td><td data-label="Kosto/njësi" class="num">${p.unit_cost != null ? money(p.unit_cost) : ''}</td><td data-label="Barkodi" class="small">${esc(p.barcode)}</td><td data-label="Kodi Prodata">${esc(p.prodata_code)}</td>
@@ -2249,6 +2249,104 @@ function operationDialog(id) {
       await api(id ? '/costing/operations/' + id : '/costing/operations', { method: id ? 'PUT' : 'POST', body: { ...v, active: id ? $('#oact', f).checked : true } });
       toast('Operacioni u ruajt');
     });
+}
+
+/* ---------- export or print the product catalogue ---------- */
+const CATALOG_COLS = [['spec', 'Specifikimi', 1], ['unit', 'Njësia', 1], ['kg', 'Pesha / 1.000 copë', 1], ['min', 'Stoku minimal', 0], ['stock', 'Në stok', 1],
+  ['locs', 'Lokacionet', 0], ['cost', 'Kostoja për njësi', 0], ['price', 'Çmimi i shitjes', 0], ['code', 'Barkodi / kodi', 1], ['bars', 'Barkod për skanim', 0]];
+function catalogFilter(f) {   // the same choice the server makes for the Excel / CSV download
+  const q = (f.q || '').trim().toLowerCase();
+  return state.products.filter(p => (f.all || p.active) && (!f.category || p.category === f.category) &&
+    (!q || [p.sku, p.name, p.spec, p.barcode, p.prodata_code].join(' ').toLowerCase().includes(q))).sort((a, b) =>
+    (a.category || '').localeCompare(b.category || '') || a.sku.localeCompare(b.sku));
+}
+function catalogDialog() {
+  const saved = store.get('vinex.catalog', { format: 'print', cols: CATALOG_COLS.filter(c => c[2]).map(c => c[0]), group: true, landscape: false });
+  const cats = [...new Set(state.products.map(p => p.category).filter(Boolean))].sort();
+  const { form } = openDialog(`<form><h2>Eksporto ose printo artikujt</h2>
+    <div class="field"><label>Si</label><select name="format">
+      <option value="print" ${saved.format === 'print' ? 'selected' : ''}>Printo, ose ruaje si PDF</option>
+      <option value="xlsx" ${saved.format === 'xlsx' ? 'selected' : ''}>Excel (.xlsx), me të gjitha fushat</option>
+      <option value="csv" ${saved.format === 'csv' ? 'selected' : ''}>CSV për ta ndryshuar dhe importuar përsëri</option></select></div>
+    <div class="two"><div class="field"><label>Kategoria</label><select name="category"><option value="">Të gjitha</option>${cats.map(c => `<option>${esc(c)}</option>`).join('')}</select></div>
+      <div class="field"><label>Kërko (shifra, emërtimi, specifikimi, barkodi)</label><input name="q" type="search" autocomplete="off"></div></div>
+    <div class="field row"><input type="checkbox" id="catall"><label for="catall">Përfshi edhe artikujt joaktivë</label></div>
+    <div id="catprint">
+      <div class="field"><label>Kolonat (shifra dhe emërtimi janë gjithmonë)</label>
+        <div class="picklist" style="max-height:none;display:grid;grid-template-columns:1fr 1fr">${CATALOG_COLS.map(([k, l]) => `<label><input type="checkbox" name="col" value="${k}" ${saved.cols.includes(k) ? 'checked' : ''}> ${l}</label>`).join('')}</div></div>
+      <div class="two"><div class="field row"><input type="checkbox" id="catgroup" ${saved.group ? 'checked' : ''}><label for="catgroup">Grupo sipas kategorisë</label></div>
+        <div class="field row"><input type="checkbox" id="catland" ${saved.landscape ? 'checked' : ''}><label for="catland">Faqe horizontale</label></div></div>
+    </div>
+    <div class="hint" id="catcount"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary" id="catgo">Printo</button></div></form>`,
+    async (v, f) => {
+      const opts = { category: v.category, q: v.q, all: $('#catall', f).checked };
+      const cols = $$('[name=col]:checked', f).map(c => c.value);
+      store.set('vinex.catalog', { format: v.format, cols, group: $('#catgroup', f).checked, landscape: $('#catland', f).checked });
+      if (v.format === 'print') return printCatalog(catalogFilter(opts), opts, cols, $('#catgroup', f).checked, $('#catland', f).checked);
+      const qs = new URLSearchParams({ ...(opts.category ? { category: opts.category } : {}), ...(opts.q ? { q: opts.q } : {}), ...(opts.all ? { all: '1' } : {}) });
+      location.href = `/api/export/products.${v.format}?${qs}`;
+      toast('Skedari po shkarkohet');
+    });
+  const update = () => {
+    const n = catalogFilter({ category: form.category.value, q: form.q.value, all: $('#catall').checked }).length;
+    const fmt_ = form.format.value;
+    $('#catprint').hidden = fmt_ !== 'print';
+    $('#catgo').textContent = fmt_ === 'print' ? 'Printo' : 'Shkarko';
+    $('#catcount').textContent = `${n} artikuj` + (fmt_ === 'csv' ? '. Kolonat janë të njëjtat si te importi: ndryshojeni në Excel dhe importojeni te Artikujt → Importo.' : '');
+  };
+  form.addEventListener('input', update); form.addEventListener('change', update); update();
+}
+async function printCatalog(list, opts, cols, group, landscape) {
+  if (!list.length) throw new Error('Asnjë artikull për të printuar');
+  const w = window.open('', '_blank');           // before any await, so the browser does not block it
+  if (!w) throw new Error('Lejoni dritaret e reja (pop-up) për të printuar');
+  if (cols.includes('bars')) await loadBarcode();
+  const stock = Object.fromEntries(state.stock.map(s => [s.id, s]));
+  const has = k => cols.includes(k);
+  const head = [['sku', 'Shifra'], ['name', 'Emërtimi'], ...CATALOG_COLS.filter(([k]) => has(k)).map(([k, l]) => [k, l])];
+  const num = new Set(['kg', 'min', 'stock', 'cost', 'price']);
+  const cell = (p, k) => {
+    const s = stock[p.id];
+    switch (k) {
+      case 'sku': return `<b>${esc(p.sku)}</b>${p.active ? '' : ' <i>(joaktiv)</i>'}`;
+      case 'name': return esc(p.name);
+      case 'spec': return esc(p.spec);
+      case 'unit': return esc(UNIT(p.unit));
+      case 'kg': return p.kg_per_1000 ? fmt(p.kg_per_1000) : '';
+      case 'min': return p.min_stock ? fmt(p.min_stock) : '';
+      case 'stock': return s ? fmt(s.total) : '';
+      case 'locs': return s ? s.locations.map(l => `${esc(l.location)}: ${fmt(l.qty)}`).join('<br>') : '';
+      case 'cost': return p.unit_cost != null ? (p.unit === 'pcs' ? `${money(p.unit_cost * 1000)} /1.000` : money(p.unit_cost)) : '';
+      case 'price': return p.sell_price != null ? (p.unit === 'pcs' ? `${money(p.sell_price * 1000)} /1.000` : money(p.sell_price)) : '';
+      case 'code': return esc(p.barcode || p.sku);
+      case 'bars': { const b = barcodeSvg(p.barcode || p.sku); return b ? `<div class="bars">${b}</div>` : ''; }
+    }
+    return '';
+  };
+  const rows = [];
+  let lastCat = null;
+  for (const p of list) {
+    if (group && p.category !== lastCat) { lastCat = p.category; rows.push(`<tr class="cat"><td colspan="${head.length}">${esc(p.category || 'Pa kategori')}</td></tr>`); }
+    rows.push(`<tr>${head.map(([k]) => `<td class="${num.has(k) ? 'n' : ''} ${k}">${cell(p, k)}</td>`).join('')}</tr>`);
+  }
+  const filters = [opts.category && `kategoria ${opts.category}`, opts.q && `kërkimi "${opts.q}"`, opts.all && 'përfshirë joaktivët'].filter(Boolean).join(', ');
+  w.document.write(`<!doctype html><html lang="sq"><head><meta charset="utf-8"><title>Katalogu i artikujve</title><style>
+    @page { size: A4 ${landscape ? 'landscape' : 'portrait'}; margin: 12mm 10mm 14mm; @bottom-right { content: counter(page) " / " counter(pages); font: 8pt Arial; } }
+    body { font: 9pt/1.35 Arial, Helvetica, sans-serif; color: #000; margin: 0; }
+    h1 { font-size: 15pt; margin: 0 0 2px; } .meta { color: #444; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; } thead { display: table-header-group; }
+    th { text-align: left; font-size: 8pt; border-bottom: 1.5px solid #000; padding: 4px 6px 4px 0; }
+    td { border-bottom: 1px solid #ccc; padding: 4px 6px 4px 0; vertical-align: top; } tr { break-inside: avoid; }
+    .n { text-align: right; white-space: nowrap; } th.n { text-align: right; }
+    tr.cat td { font-weight: bold; font-size: 10pt; border-bottom: 1px solid #000; padding-top: 10px; }
+    .bars svg { display: block; width: 46mm; height: 9mm; } .code { font-family: "Courier New", monospace; }
+    @media screen { body { margin: 16px; } }</style></head><body>
+    <h1>Katalogu i artikujve</h1>
+    <div class="meta">Vinex Fasteners · ${sqDate(new Date(), 'dmy')} · ${list.length} artikuj${filters ? ' · ' + esc(filters) : ''}${has('stock') || has('locs') ? ' · stoku në momentin e printimit' : ''}</div>
+    <table><thead><tr>${head.map(([k, l]) => `<th class="${num.has(k) ? 'n' : ''}">${l}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>
+    </body></html>`);
+  w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
 }
 
 const VIEWS = { dashboard: viewDashboard, stock: viewStock,

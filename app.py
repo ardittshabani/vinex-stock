@@ -21,6 +21,7 @@ from flask import Flask, Response, g, got_request_exception, jsonify, request, s
 import analytics
 import auth
 import backup
+import costing
 import insights
 import notify
 import prodata
@@ -72,7 +73,7 @@ CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('admin','staff','viewer')),
+    role TEXT NOT NULL CHECK(role IN ('admin','staff','engineer','viewer')),
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
@@ -128,6 +129,58 @@ CREATE TABLE IF NOT EXISTS po_lines(
     unit_cost REAL
 );
 CREATE INDEX IF NOT EXISTS ix_po_lines_po ON po_lines(po_id);
+CREATE TABLE IF NOT EXISTS operations(         -- production steps and what they cost (rates set by the admin)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    charge TEXT NOT NULL CHECK(charge IN ('hour','kg','per1000')),
+    rate REAL NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE TABLE IF NOT EXISTS norm_versions(       -- engineering norms per product: proposed by engineers, approved by an admin
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','approved','rejected','superseded')),
+    material_id INTEGER REFERENCES products(id),
+    material_per_1000 REAL,
+    scrap_pct REAL NOT NULL DEFAULT 0,
+    overhead_pct REAL NOT NULL DEFAULT 0,
+    kg_per_1000 REAL,
+    operations TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    cost REAL,                                  -- standard cost per unit when proposed
+    cost_at_approval REAL,                      -- ... and when approved (this becomes the product's standard cost)
+    proposed_by TEXT NOT NULL DEFAULT '',
+    proposed_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    decided_by TEXT,
+    decided_at TEXT,
+    decision_note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_norms_product ON norm_versions(product_id, status);
+CREATE TABLE IF NOT EXISTS price_proposals(     -- selling prices: proposed, then approved by an admin
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    price REAL NOT NULL,
+    old_price REAL,
+    cost_basis REAL,
+    margin_pct REAL,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','approved','rejected','superseded')),
+    proposed_by TEXT NOT NULL DEFAULT '',
+    proposed_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    decided_by TEXT,
+    decided_at TEXT,
+    decision_note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_prices_product ON price_proposals(product_id, status);
+CREATE TABLE IF NOT EXISTS price_history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    price REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
 CREATE TABLE IF NOT EXISTS customers(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -283,6 +336,20 @@ def init_db():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     db = connect()
     db.execute("PRAGMA journal_mode=WAL")
+    # the engineer role (norms and prices) needs the users table's role check widened: rebuild it once
+    old = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+    if old and "'engineer'" not in old["sql"]:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.executescript("""BEGIN;
+            CREATE TABLE users_new(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','staff','engineer','viewer')),
+                active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
+            INSERT INTO users_new(id, username, password_hash, role, active, created_at)
+                SELECT id, username, password_hash, role, active, created_at FROM users;
+            DROP TABLE users;
+            ALTER TABLE users_new RENAME TO users;
+            COMMIT;""")
+        db.execute("PRAGMA foreign_keys=ON")
     db.executescript(SCHEMA)
     # upgrade databases created by an earlier version
     for table, column, ddl in (("products", "barcode", "ALTER TABLE products ADD COLUMN barcode TEXT"),
@@ -293,7 +360,10 @@ def init_db():
                                ("movements", "po_line_id", "ALTER TABLE movements ADD COLUMN po_line_id INTEGER REFERENCES po_lines(id)"),
                                ("movements", "unit_cost", "ALTER TABLE movements ADD COLUMN unit_cost REAL"),
                                ("movements", "customer_id", "ALTER TABLE movements ADD COLUMN customer_id INTEGER REFERENCES customers(id)"),
-                               ("products", "supplier_id", "ALTER TABLE products ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id)")):
+                               ("products", "supplier_id", "ALTER TABLE products ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id)"),
+                               ("products", "standard_cost", "ALTER TABLE products ADD COLUMN standard_cost REAL"),
+                               ("products", "sell_price", "ALTER TABLE products ADD COLUMN sell_price REAL"),
+                               ("products", "norm_id", "ALTER TABLE products ADD COLUMN norm_id INTEGER")):
         if column not in {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}:
             db.execute(ddl)
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_products_barcode ON products(barcode) WHERE barcode IS NOT NULL")
@@ -419,6 +489,8 @@ SETTING_DEFAULTS = {
     "weekly_report": "1",       # Monday summary
     "alert_hour": "7",          # send after this hour (server local time)
     "error_alerts": "1",        # alert on unexpected server errors
+    "cost_tolerance_pct": "10", # flag products whose real cost is this far from the standard cost
+    "default_margin_pct": "25", # margin (% of the selling price) suggested for new price lists
 }
 
 
@@ -809,6 +881,9 @@ def delete_product(pid):
         db.execute("DELETE FROM pending_counts WHERE product_id=?", (pid,))
         db.execute("DELETE FROM movements WHERE product_id=?", (pid,))
         db.execute("DELETE FROM cost_history WHERE product_id=?", (pid,))
+        db.execute("UPDATE norm_versions SET material_id=NULL WHERE material_id=?", (pid,))
+        for t in ("norm_versions", "price_proposals", "price_history"):
+            db.execute(f"DELETE FROM {t} WHERE product_id=?", (pid,))
         db.execute("UPDATE lot_files SET product_id=NULL WHERE product_id=?", (pid,))
         db.execute("DELETE FROM products WHERE id=?", (pid,))
         audit(db, "product", pid, "delete", p["sku"], name=p["name"], movements_deleted=moves)
@@ -1752,6 +1827,352 @@ def download_fresh_backup():
 
 
 
+# ---------------------------------------------------------------- standard cost from engineering norms, selling prices
+# Engineers propose norms (material per 1,000, scrap, operations, overhead) and selling prices; an admin approves.
+# See costing.py for the calculation.
+def operations_by_id(db):
+    return {r["id"]: dict(r) for r in db.execute("SELECT * FROM operations")}
+
+
+def norm_from_row(r):
+    return {"material_id": r["material_id"], "material_per_1000": r["material_per_1000"], "scrap_pct": r["scrap_pct"],
+            "overhead_pct": r["overhead_pct"], "kg_per_1000": r["kg_per_1000"], "operations": json.loads(r["operations"] or "[]")}
+
+
+def norm_cost(db, product, norm, ops=None):
+    """Cost per unit of `product` under `norm`, valued with today's material cost and operation rates."""
+    p = dict(product)
+    if norm.get("kg_per_1000"):
+        p["kg_per_1000"] = norm["kg_per_1000"]               # a proposed weight counts in its own calculation
+    mat = db.execute("SELECT * FROM products WHERE id=?", (norm["material_id"],)).fetchone() if norm.get("material_id") else None
+    return costing.compute(norm, p, dict(mat) if mat else None, ops if ops is not None else operations_by_id(db))
+
+
+def norm_payload(db, product, d):
+    """Validate a norm sent by the page."""
+    sku = text(d, "material_sku")
+    mat = None
+    if sku:
+        mat = db.execute("SELECT id, unit FROM products WHERE lower(sku)=lower(?)", (sku,)).fetchone()
+        if not mat:
+            raise ApiError(f"Lënda e parë '{sku}' nuk është artikull")
+        if mat["id"] == product["id"]:
+            raise ApiError("Një artikull nuk mund të prodhohet nga vetvetja")
+    per = num(d.get("material_per_1000"), "Lënda për 1.000", 0, required=False, places=4)
+    if mat and not per:
+        raise ApiError("Shkruani sasinë e lëndës për 1.000")
+    ops, out_ops = operations_by_id(db), []
+    for o in d.get("operations") or []:
+        if not isinstance(o, dict) or o.get("operation_id") in (None, ""):
+            continue
+        oid = int(o["operation_id"])
+        if oid not in ops:
+            raise ApiError("Operacioni nuk ekziston")
+        out_ops.append({"operation_id": oid, "qty": num(o.get("qty"), f"Sasia ({ops[oid]['name']})", 0, required=False, places=4)})
+    norm = {"material_id": mat["id"] if mat else None, "material_per_1000": per if mat else None,
+            "scrap_pct": num(d.get("scrap_pct") or 0, "Skrapi %", 0, places=2),
+            "overhead_pct": num(d.get("overhead_pct") or 0, "Shpenzimet e përgjithshme %", 0, places=2),
+            "kg_per_1000": num(d.get("kg_per_1000"), "Pesha e 1.000 copëve", 0, required=False, places=4) or None,
+            "operations": out_ops}
+    if norm["scrap_pct"] > 100 or norm["overhead_pct"] > 500:
+        raise ApiError("Skrapi ose shpenzimet e përgjithshme janë shumë të larta")
+    if not mat and not out_ops:
+        raise ApiError("Norma duhet të ketë lëndë të parë ose së paku një operacion")
+    return norm
+
+
+def costing_product(db, pid):
+    p = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        raise ApiError("Artikulli nuk u gjet", 404)
+    return p
+
+
+def norm_dict(db, r, product, ops):
+    n = norm_from_row(r)
+    mat = db.execute("SELECT sku, name, unit FROM products WHERE id=?", (r["material_id"],)).fetchone() if r["material_id"] else None
+    return {**{k: r[k] for k in r.keys() if k != "operations"}, **n, "material_sku": mat["sku"] if mat else None,
+            "material_unit": mat["unit"] if mat else None,
+            "operations": [{**o, "name": ops.get(o["operation_id"], {}).get("name", "?"), "charge": ops.get(o["operation_id"], {}).get("charge")}
+                           for o in n["operations"]],
+            "today": norm_cost(db, product, n, ops)}
+
+
+@app.get("/api/costing/operations")
+def list_operations():
+    return jsonify([dict(r) for r in get_db().execute("SELECT * FROM operations ORDER BY active DESC, name")])
+
+
+def operation_fields(d):
+    charge = text(d, "charge")
+    if charge not in costing.CHARGES:
+        raise ApiError("Mënyra e llogaritjes duhet të jetë për orë, për kg ose për 1.000")
+    return {"name": text(d, "name", required=True), "charge": charge, "rate": num(d.get("rate"), "Tarifa", 0, places=4),
+            "note": text(d, "note"), "active": 0 if d.get("active") is False else 1}
+
+
+@app.post("/api/costing/operations")
+def create_operation():
+    f, db = operation_fields(request.get_json(force=True) or {}), get_db()
+    try:
+        cur = db.execute("INSERT INTO operations(name, charge, rate, note, active) VALUES (:name,:charge,:rate,:note,:active)", f)
+    except sqlite3.IntegrityError:
+        raise ApiError(f"Operacioni '{f['name']}' ekziston", 409)
+    audit(db, "operation", cur.lastrowid, "create", f["name"], charge=f["charge"], rate=f["rate"])
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.put("/api/costing/operations/<int:oid>")
+def update_operation(oid):
+    f, db = operation_fields(request.get_json(force=True) or {}), get_db()
+    before = db.execute("SELECT * FROM operations WHERE id=?", (oid,)).fetchone()
+    if not before:
+        raise ApiError("Operacioni nuk u gjet", 404)
+    try:
+        db.execute("UPDATE operations SET name=:name, charge=:charge, rate=:rate, note=:note, active=:active WHERE id=:id", {**f, "id": oid})
+    except sqlite3.IntegrityError:
+        raise ApiError(f"Operacioni '{f['name']}' ekziston", 409)
+    changes = diff(dict(before), f, ("name", "charge", "rate", "note", "active"))
+    if changes:
+        audit(db, "operation", oid, "update", f["name"], **changes)
+    return jsonify(ok=True)
+
+
+@app.post("/api/costing/preview")
+def preview_norm():
+    """Engineers and admins: the cost a norm would give, without saving anything."""
+    d = request.get_json(force=True) or {}
+    db = get_db()
+    p = costing_product(db, d.get("product_id"))
+    return jsonify(norm_cost(db, p, norm_payload(db, p, d)))
+
+
+def approve_norm(db, nid):
+    r = db.execute("SELECT * FROM norm_versions WHERE id=?", (nid,)).fetchone()
+    if not r:
+        raise ApiError("Norma nuk u gjet", 404)
+    if r["status"] != "proposed":
+        raise ApiError("Kjo normë është vendosur tashmë")
+    p = costing_product(db, r["product_id"])
+    n = norm_from_row(r)
+    calc = norm_cost(db, p, n)
+    if calc["problems"]:
+        raise ApiError("Norma nuk mund të miratohet: " + "; ".join(calc["problems"]))
+    db.execute("UPDATE norm_versions SET status='superseded' WHERE product_id=? AND status='approved'", (p["id"],))
+    db.execute("""UPDATE norm_versions SET status='approved', cost_at_approval=?, decided_by=?, decided_at=datetime('now','localtime'),
+                  decision_note=? WHERE id=?""", (calc["total"], g.user["username"], text(request.get_json(silent=True) or {}, "note"), nid))
+    # the approved norm is the product's standard cost; its material link and weight feed the raw-material forecast too
+    db.execute("""UPDATE products SET standard_cost=?, norm_id=?, material_id=COALESCE(?, material_id),
+                  material_per_1000=COALESCE(?, material_per_1000), kg_per_1000=COALESCE(?, kg_per_1000) WHERE id=?""",
+               (calc["total"], nid, n["material_id"], n["material_per_1000"], n["kg_per_1000"], p["id"]))
+    audit(db, "norm", nid, "approve", p["sku"], standard_cost=[p["standard_cost"], calc["total"]], proposed_by=r["proposed_by"])
+
+
+@app.post("/api/costing/norms")
+def propose_norm():
+    """Engineers and admins propose; with approve=true an admin applies it at once. A new proposal replaces an
+    older one still waiting for the same product."""
+    d = request.get_json(force=True) or {}
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        p = costing_product(db, d.get("product_id"))
+        n = norm_payload(db, p, d)
+        calc = norm_cost(db, p, n)
+        db.execute("UPDATE norm_versions SET status='superseded' WHERE product_id=? AND status='proposed'", (p["id"],))
+        cur = db.execute("""INSERT INTO norm_versions(product_id, material_id, material_per_1000, scrap_pct, overhead_pct, kg_per_1000,
+                            operations, note, cost, proposed_by) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                         (p["id"], n["material_id"], n["material_per_1000"], n["scrap_pct"], n["overhead_pct"], n["kg_per_1000"],
+                          json.dumps(n["operations"]), text(d, "note"), calc["total"], g.user["username"]))
+        audit(db, "norm", cur.lastrowid, "propose", p["sku"], cost=calc["total"])
+        if d.get("approve") is True:
+            if g.user["role"] != "admin":
+                raise ApiError("Vetëm administratori miraton", 403)
+            approve_norm(db, cur.lastrowid)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(id=cur.lastrowid, cost=calc["total"], problems=calc["problems"]), 201
+
+
+@app.post("/api/costing/norms/<int:nid>/<any(approve, reject):action>")
+def decide_norm(nid, action):
+    """Admin only."""
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if action == "approve":
+            approve_norm(db, nid)
+        else:
+            r = db.execute("SELECT n.status, p.sku FROM norm_versions n JOIN products p ON p.id=n.product_id WHERE n.id=?", (nid,)).fetchone()
+            if not r:
+                raise ApiError("Norma nuk u gjet", 404)
+            if r["status"] != "proposed":
+                raise ApiError("Kjo normë është vendosur tashmë")
+            note = text(request.get_json(silent=True) or {}, "note")
+            db.execute("""UPDATE norm_versions SET status='rejected', decided_by=?, decided_at=datetime('now','localtime'), decision_note=?
+                          WHERE id=?""", (g.user["username"], note, nid))
+            audit(db, "norm", nid, "reject", r["sku"], note=note)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True)
+
+
+def price_rows(db, items):
+    """Validate price proposals [{product_id, price, note}]."""
+    out = []
+    for i, it in enumerate(items if isinstance(items, list) else [], start=1):
+        if not isinstance(it, dict):
+            raise ApiError(f"Rreshti {i} është i pavlefshëm")
+        p = costing_product(db, it.get("product_id"))
+        price = num(it.get("price"), f"Çmimi ({p['sku']})", 0.0001, places=6)
+        out.append((p, price, text(it, "note")))
+    if not out:
+        raise ApiError("Asnjë çmim për t'u propozuar")
+    return out
+
+
+def apply_price(db, pp):
+    p = costing_product(db, pp["product_id"])
+    db.execute("UPDATE products SET sell_price=? WHERE id=?", (pp["price"], p["id"]))
+    db.execute("INSERT INTO price_history(product_id, price, source) VALUES (?,?,?)", (p["id"], pp["price"], f"proposal {pp['id']}"))
+    db.execute("""UPDATE price_proposals SET status='approved', decided_by=?, decided_at=datetime('now','localtime'), decision_note=?
+                  WHERE id=?""", (g.user["username"], text(request.get_json(silent=True) or {}, "note"), pp["id"]))
+    audit(db, "price", p["id"], "approve", p["sku"], price=[p["sell_price"], pp["price"]], proposed_by=pp["proposed_by"])
+
+
+@app.post("/api/costing/prices")
+def propose_prices():
+    """Engineers and admins. Body: items [{product_id, price, note}], approve (admin: apply at once)."""
+    d = request.get_json(force=True) or {}
+    db = get_db()
+    if d.get("approve") is True and g.user["role"] != "admin":
+        raise ApiError("Vetëm administratori miraton", 403)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        ids = []
+        for p, price, note in price_rows(db, d.get("items")):
+            basis = p["standard_cost"] if p["standard_cost"] is not None else p["unit_cost"]
+            db.execute("UPDATE price_proposals SET status='superseded' WHERE product_id=? AND status='proposed'", (p["id"],))
+            cur = db.execute("""INSERT INTO price_proposals(product_id, price, old_price, cost_basis, margin_pct, note, proposed_by)
+                                VALUES (?,?,?,?,?,?,?)""", (p["id"], price, p["sell_price"], basis, costing.margin_pct(price, basis), note, g.user["username"]))
+            ids.append(cur.lastrowid)
+            if d.get("approve") is True:
+                apply_price(db, db.execute("SELECT * FROM price_proposals WHERE id=?", (cur.lastrowid,)).fetchone())
+        audit(db, "price", None, "propose", f"{len(ids)} çmime", approved=d.get("approve") is True)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ids=ids), 201
+
+
+@app.post("/api/costing/prices/decide")
+def decide_prices():
+    """Admin only. Body: ids [...], action approve | reject, note."""
+    d = request.get_json(force=True) or {}
+    action, ids = text(d, "action"), d.get("ids") if isinstance(d.get("ids"), list) else []
+    if action not in ("approve", "reject") or not ids:
+        raise ApiError("Zgjidhni çmimet dhe veprimin")
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = 0
+        for pid_ in ids:
+            pp = db.execute("SELECT * FROM price_proposals WHERE id=?", (pid_,)).fetchone()
+            if not pp or pp["status"] != "proposed":
+                continue
+            if action == "approve":
+                apply_price(db, pp)
+            else:
+                db.execute("""UPDATE price_proposals SET status='rejected', decided_by=?, decided_at=datetime('now','localtime'),
+                              decision_note=? WHERE id=?""", (g.user["username"], text(d, "note"), pp["id"]))
+                audit(db, "price", pp["product_id"], "reject", "", price=pp["price"])
+            done += 1
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(done=done)
+
+
+@app.get("/api/costing")
+def costing_overview():
+    """Per product: approved standard cost, the same norm valued today, real (average) cost, selling price, margin,
+    and what is waiting for approval."""
+    db = get_db()
+    tol = float(get_setting(db, "cost_tolerance_pct") or 10)
+    ops = operations_by_id(db)
+    approved = {r["product_id"]: r for r in db.execute("SELECT * FROM norm_versions WHERE status='approved'")}
+    pend_n = {r["product_id"]: r["id"] for r in db.execute("SELECT product_id, id FROM norm_versions WHERE status='proposed'")}
+    pend_p = {r["product_id"]: r for r in db.execute("SELECT * FROM price_proposals WHERE status='proposed'")}
+    rows = []
+    for p in db.execute("SELECT * FROM products WHERE active=1 ORDER BY sku"):
+        n = approved.get(p["id"])
+        today = norm_cost(db, p, norm_from_row(n), ops)["total"] if n else None
+        std, actual = p["standard_cost"], p["unit_cost"]
+        var = round((actual - std) / std * 100, 1) if std and actual is not None else None
+        drift = round((today - std) / std * 100, 1) if std and today is not None else None
+        pp = pend_p.get(p["id"])
+        rows.append({"id": p["id"], "sku": p["sku"], "name": p["name"], "category": p["category"], "unit": p["unit"],
+                     "standard_cost": std, "today_cost": today, "actual_cost": actual, "variance_pct": var, "drift_pct": drift,
+                     "sell_price": p["sell_price"], "margin_pct": costing.margin_pct(p["sell_price"], std if std is not None else actual),
+                     "norm_id": n["id"] if n else None, "norm_approved_at": n["decided_at"] if n else None,
+                     "pending_norm": pend_n.get(p["id"]), "pending_price": dict(pp) if pp else None,
+                     "off": bool(var is not None and abs(var) > tol), "drifted": bool(drift is not None and abs(drift) > tol)})
+    return jsonify(products=rows, tolerance_pct=tol, default_margin_pct=float(get_setting(db, "default_margin_pct") or 25),
+                   summary={"products": len(rows), "with_norm": sum(1 for r in rows if r["norm_id"]),
+                            "pending": len(pend_n) + len(pend_p), "off": sum(1 for r in rows if r["off"]),
+                            "drifted": sum(1 for r in rows if r["drifted"]), "with_price": sum(1 for r in rows if r["sell_price"])})
+
+
+@app.get("/api/costing/product/<int:pid>")
+def costing_detail(pid):
+    db = get_db()
+    p = costing_product(db, pid)
+    ops = operations_by_id(db)
+    norms = [norm_dict(db, r, p, ops) for r in db.execute(
+        "SELECT * FROM norm_versions WHERE product_id=? ORDER BY id DESC LIMIT 20", (pid,))]
+    prices = [dict(r) for r in db.execute("SELECT * FROM price_proposals WHERE product_id=? ORDER BY id DESC LIMIT 20", (pid,))]
+    return jsonify(product=dict(p), approved=next((n for n in norms if n["status"] == "approved"), None),
+                   pending=next((n for n in norms if n["status"] == "proposed"), None), history=norms, prices=prices)
+
+
+@app.get("/api/costing/pending")
+def costing_pending():
+    db = get_db()
+    norms = [dict(r) for r in db.execute(
+        """SELECT n.id, n.product_id, n.cost, n.note, n.proposed_by, n.proposed_at, p.sku, p.name, p.unit, p.standard_cost
+           FROM norm_versions n JOIN products p ON p.id=n.product_id WHERE n.status='proposed' ORDER BY n.id""")]
+    prices = [dict(r) for r in db.execute(
+        """SELECT pp.*, p.sku, p.name, p.unit, p.standard_cost FROM price_proposals pp JOIN products p ON p.id=pp.product_id
+           WHERE pp.status='proposed' ORDER BY pp.id""")]
+    return jsonify(norms=norms, prices=prices)
+
+
+@app.get("/api/export/pricelist.csv")
+def export_pricelist():
+    rows = [[p["sku"], p["name"], p["category"], p["spec"], UNIT_SQ.get(p["unit"], p["unit"]), p["sell_price"],
+             round(p["sell_price"] * 1000, 2) if p["unit"] == "pcs" else ""]
+            for p in get_db().execute("SELECT * FROM products WHERE active=1 AND sell_price IS NOT NULL ORDER BY category, sku")]
+    return csv_response("pricelist.csv", ["Shifra", "Emërtimi", "Kategoria", "Specifikimi", "Njësia", "Çmimi për njësi (€)", "Çmimi për 1.000 copë (€)"], rows)
+
+
+@app.get("/api/export/costing.csv")
+def export_costing():
+    data = costing_overview().get_json()
+    rows = [[r["sku"], r["name"], r["category"], UNIT_SQ.get(r["unit"], r["unit"]), r["standard_cost"] if r["standard_cost"] is not None else "",
+             r["today_cost"] if r["today_cost"] is not None else "", r["actual_cost"] if r["actual_cost"] is not None else "",
+             r["variance_pct"] if r["variance_pct"] is not None else "", r["sell_price"] if r["sell_price"] is not None else "",
+             r["margin_pct"] if r["margin_pct"] is not None else ""] for r in data["products"]]
+    return csv_response("costing.csv", ["Shifra", "Emërtimi", "Kategoria", "Njësia", "Kostoja standarde (€)", "Sipas normës sot (€)",
+                                        "Kostoja reale (€)", "Diferenca %", "Çmimi i shitjes (€)", "Marzha %"], rows)
+
+
+
 # ---------------------------------------------------------------- customers
 @app.get("/api/customers")
 def list_customers():
@@ -2044,6 +2465,10 @@ def daily_alerts(db):
                      _lines(losses, lambda r: f"  {r['sku']}: {r['qty']:g} {r['unit']}, {r['value']:.2f} €, nga {r['operator']}"))
     if pending:
         parts.append(f"{pending} numërime presin miratimin e administratorit.")
+    waiting = db.execute("""SELECT (SELECT COUNT(*) FROM norm_versions WHERE status='proposed'),
+                                   (SELECT COUNT(*) FROM price_proposals WHERE status='proposed')""").fetchone()
+    if waiting[0] or waiting[1]:
+        parts.append(f"Presin miratim: {waiting[0]} norma teknike dhe {waiting[1]} çmime shitjeje.")
     if stale:
         parts.append("Kopja rezervë automatike nuk është bërë prej kohësh. Kontrolloni faqen Kopjet rezervë.")
     if off_failed:

@@ -1806,34 +1806,72 @@ function loadQR() {
   });
   return qrLoading;
 }
+let bcLoading;
+function loadBarcode() {
+  if (window.JsBarcode) return Promise.resolve();
+  bcLoading ??= new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = '/static/vendor/jsbarcode-code128.min.js';
+    s.onload = resolve;
+    s.onerror = () => { bcLoading = null; reject(new Error('Gjeneruesi i barkodeve nuk u ngarkua')); };
+    document.head.appendChild(s);
+  });
+  return bcLoading;
+}
+/* Code 128: read by every USB / Bluetooth scanner and by phone cameras. Bars only; the text is printed under it.
+   Returns null for text Code 128 cannot hold (letters outside ASCII such as ë), so that label falls back to QR. */
+function barcodeSvg(text) {
+  if (!/^[\x20-\x7e]+$/.test(text)) return null;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  try { JsBarcode(svg, text, { format: 'CODE128', displayValue: false, width: 2, height: 60, margin: 20, background: '#ffffff' }); }
+  catch { return null; }
+  const w = svg.getAttribute('width'), h = svg.getAttribute('height');
+  svg.setAttribute('viewBox', `0 0 ${parseFloat(w)} ${parseFloat(h)}`);
+  svg.setAttribute('preserveAspectRatio', 'none');    // stretched evenly across the label: bars keep their proportions
+  svg.removeAttribute('width'); svg.removeAttribute('height'); svg.removeAttribute('style');
+  return svg.outerHTML;
+}
 function qrSvg(text) { const q = qrcode(0, 'M'); q.addData(text, 'Byte'); q.make(); return q.createSvgTag({ cellSize: 4, margin: 0, scalable: true }); }
 /* what each code holds: a product label = its barcode (else SKU), so any scanner finds it; lot and location labels use the app's own prefix */
 const productLabelItem = p => ({ code: p.barcode || p.sku, title: p.sku, sub: p.name, line: [p.spec, UNIT(p.unit)].filter(Boolean).join(' · ') });
-const lotLabelItem = (p, lot) => ({ code: `VX1|L|${p.sku}|${lot}`, title: p.sku, sub: p.name, line: `Loti / shkrirja: ${lot}` });
-const locLabelItem = l => ({ code: `VX1|P|${l.name}`, title: l.name, sub: 'Lokacion', line: '' });
+/* short codes keep 1D barcodes narrow enough for small labels: VXL<product id>-<lot>, VXP<location id> */
+const lotLabelItem = (p, lot) => ({ code: `VXL${p.id}-${lot}`, title: p.sku, sub: p.name, line: `Loti / shkrirja: ${lot}` });
+const locLabelItem = l => ({ code: `VXP${l.id}`, title: l.name, sub: 'Lokacion', line: '' });
 const LABEL_FORMATS = { a4: 'A4, 3 × 8 etiketa (70 × 37 mm)', roll: 'Printer etiketash, 100 × 50 mm', small: 'Printer etiketash, 57 × 32 mm' };
 function labelsDialog(items, title) {
+  const kind = store.get('vinex.labelcode', 'barcode');
   openDialog(`<form><h2>${esc(title || 'Printo etiketa')}</h2>
-    <p class="muted" style="margin:-6px 0 12px">${items.length} ${items.length === 1 ? 'etiketë' : 'etiketa'}. Kodi QR lexohet nga skaneri i telefonit dhe nga skanerët USB që lexojnë QR.</p>
-    <div class="two"><div class="field"><label>Formati</label><select name="format">${Object.entries(LABEL_FORMATS).map(([k, l]) => `<option value="${k}" ${store.get('vinex.labelfmt', 'a4') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-      <div class="field"><label>Kopje për secilën</label><input name="copies" type="number" min="1" max="200" step="1" value="1"></div></div>
+    <p class="muted" style="margin:-6px 0 12px">${items.length} ${items.length === 1 ? 'etiketë' : 'etiketa'}.</p>
+    <div class="two"><div class="field"><label>Kodi</label><select name="kind"><option value="barcode" ${kind === 'barcode' ? 'selected' : ''}>Barkod (Code 128): çdo skaner</option><option value="qr" ${kind === 'qr' ? 'selected' : ''}>Kod QR: telefoni dhe skanerët 2D</option></select></div>
+      <div class="field"><label>Formati</label><select name="format">${Object.entries(LABEL_FORMATS).map(([k, l]) => `<option value="${k}" ${store.get('vinex.labelfmt', 'a4') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+    <div class="field" style="max-width:200px"><label>Kopje për secilën</label><input name="copies" type="number" min="1" max="200" step="1" value="1"></div>
+    <p class="hint">Barkodi lexohet nga çdo skaner USB / Bluetooth dhe nga kamera e telefonit. Printoni me cilësi "Best" dhe pa shkallëzim ("Actual size"), që vijat të mbeten të qarta.</p>
     <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Printo</button></div></form>`,
-    async v => { store.set('vinex.labelfmt', v.format); await printLabels(items, v.format, Math.max(1, Math.min(200, +v.copies || 1))); });
+    async v => { store.set('vinex.labelfmt', v.format); store.set('vinex.labelcode', v.kind); await printLabels(items, v.format, Math.max(1, Math.min(200, +v.copies || 1)), v.kind); });
 }
-async function printLabels(items, format, copies = 1) {
+async function printLabels(items, format, copies = 1, kind = 'barcode') {
   const w = window.open('', '_blank');           // opened before any await, so the browser does not block it
   if (!w) throw new Error('Lejoni dritaret e reja (pop-up) për të printuar');
-  await loadQR();
+  await Promise.all([loadQR(), kind === 'barcode' ? loadBarcode() : null]);
   const all = items.flatMap(i => Array(copies).fill(i));
-  const page = { a4: '@page{size:A4;margin:0} body{display:grid;grid-template-columns:repeat(3,70mm);grid-auto-rows:37.1mm} .l{width:70mm;height:37.1mm}',
-                 roll: '@page{size:100mm 50mm;margin:0} .l{width:100mm;height:50mm;page-break-after:always} .l b{font-size:16pt} .l .q{width:40mm;height:40mm}',
-                 small: '@page{size:57mm 32mm;margin:0} .l{width:57mm;height:32mm;page-break-after:always} .l b{font-size:9pt} .l .q{width:24mm;height:24mm} .l .s,.l .x{font-size:6.5pt}' }[format];
+  const page = { a4: '@page{size:A4;margin:0} body{display:grid;grid-template-columns:repeat(3,70mm);grid-auto-rows:37.1mm} .l{width:70mm;height:37.1mm} .bc{height:13mm}',
+                 roll: '@page{size:100mm 50mm;margin:0} .l{width:100mm;height:50mm;page-break-after:always} .l b{font-size:16pt} .l .q{width:40mm;height:40mm} .bc{height:20mm} .s{font-size:10pt} .code{font-size:9pt}',
+                 small: '@page{size:57mm 32mm;margin:0} .l{width:57mm;height:32mm;padding:2mm;page-break-after:always} .l b{font-size:9pt} .l .q{width:24mm;height:24mm} .l .s,.l .x{font-size:6.5pt} .bc{height:11mm}' }[format];
+  const label = i => {
+    const bars = kind === 'barcode' ? barcodeSvg(i.code) : null;
+    const text = `<b>${esc(i.title)}</b><div class="s">${esc(i.sub)}</div>${i.line ? `<div class="x">${esc(i.line)}</div>` : ''}`;
+    return bars ? `<div class="l v"><div class="t">${text}</div><div class="bc">${bars}</div><div class="code">${esc(i.code)}</div></div>`
+      : `<div class="l"><div class="q">${qrSvg(i.code)}</div><div class="t">${text}</div></div>`;
+  };
   w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Etiketa</title><style>
     *{box-sizing:border-box} body{margin:0;font-family:Arial,Helvetica,sans-serif;color:#000}
     .l{display:flex;align-items:center;gap:3mm;padding:3mm;overflow:hidden} .q{flex:none;width:28mm;height:28mm} .q svg{width:100%;height:100%}
-    .t{min-width:0} .l b{display:block;font-size:11pt;word-break:break-all} .s{font-size:8pt;margin-top:1mm} .x{font-size:7.5pt;margin-top:1mm;color:#333}
+    .l.v{flex-direction:column;align-items:stretch;justify-content:space-between;gap:1mm} .bc svg{display:block;width:100%;height:100%}
+    .code{font:8pt/1 "Courier New",monospace;text-align:center;letter-spacing:.5px}
+    .t{min-width:0} .l b{display:block;font-size:11pt;overflow-wrap:anywhere} .s{font-size:8pt;margin-top:1mm} .x{font-size:7.5pt;margin-top:1mm;color:#333}
+    .l.v .s,.l.v .x{margin-top:.5mm;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     ${page} @media screen{body{background:#ddd;gap:2px;padding:8px}.l{background:#fff}}</style></head><body>
-    ${all.map(i => `<div class="l"><div class="q">${qrSvg(i.code)}</div><div class="t"><b>${esc(i.title)}</b><div class="s">${esc(i.sub)}</div>${i.line ? `<div class="x">${esc(i.line)}</div>` : ''}</div></div>`).join('')}
+    ${all.map(label).join('')}
     </body></html>`);
   w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
 }

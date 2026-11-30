@@ -913,6 +913,18 @@ def lookup():
             if not p:
                 raise ApiError(f"Asnjë artikull aktiv me shifrën '{parts[2]}'", 404)
             return jsonify({**dict(p), "lot": parts[3]})
+    # short codes for 1D barcode labels (a long code makes a barcode too wide): VXP<location id>, VXL<product id>-<lot>
+    short = re.fullmatch(r"VX([PL])(\d{1,9})(?:-(.+))?", code, re.IGNORECASE)
+    if short:
+        kind, num_id, lot_ = short[1].upper(), int(short[2]), short[3]
+        if kind == "P" and lot_ is None:
+            loc = db.execute("SELECT id, name FROM locations WHERE id=? AND active=1", (num_id,)).fetchone()
+            if loc:
+                return jsonify(location_id=loc["id"], location=loc["name"])
+        if kind == "L" and lot_:
+            p = db.execute("SELECT id, sku, name, unit FROM products WHERE id=? AND active=1", (num_id,)).fetchone()
+            if p:
+                return jsonify({**dict(p), "lot": lot_})
     p = db.execute(
         """SELECT id, sku, name, unit FROM products
            WHERE active=1 AND (barcode=? OR lower(sku)=lower(?) OR lower(prodata_code)=lower(?))

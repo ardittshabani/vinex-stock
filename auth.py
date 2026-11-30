@@ -61,7 +61,7 @@ def allowed(role, method, path):
         return False
     if method in ("GET", "HEAD"):
         return True
-    return role == "staff" and method == "POST" and (path == "/api/movements" or bool(STAFF_RECEIVE_RE.match(path)))
+    return role == "staff" and method == "POST" and (path in ("/api/movements", "/api/lots/files") or bool(STAFF_RECEIVE_RE.match(path)))
 
 
 def _secret_key(connect):
@@ -104,7 +104,7 @@ def _bootstrap_admin(connect):
     db.close()
 
 
-def init(app, get_db, connect, ApiError):
+def init(app, get_db, connect, ApiError, audit=lambda *a, **k: None):
     app.secret_key = _secret_key(connect)
     app.config.update(
         SESSION_COOKIE_HTTPONLY=True,
@@ -197,6 +197,7 @@ def init(app, get_db, connect, ApiError):
         new_hash = generate_password_hash(d["new"])
         get_db().execute("UPDATE users SET password_hash=? WHERE id=?", (new_hash, g.user["id"]))
         session["ph"] = new_hash[-16:]
+        audit(get_db(), "user", g.user["id"], "password", g.user["username"])
         return jsonify(ok=True)
 
     # ------------------------------------------------------------ user management (admin only)
@@ -218,6 +219,7 @@ def init(app, get_db, connect, ApiError):
                                    (username, generate_password_hash(d["password"]), role))
         except sqlite3.IntegrityError:
             raise ApiError(f"Përdoruesi '{username}' ekziston", 409)
+        audit(get_db(), "user", cur.lastrowid, "create", username, role=role)
         return jsonify(id=cur.lastrowid), 201
 
     @app.put("/api/users/<int:uid>")
@@ -239,6 +241,11 @@ def init(app, get_db, connect, ApiError):
             if others == 0:
                 raise ApiError("Duhet të mbetet të paktën një administrator aktiv")
         db.execute("UPDATE users SET role=?, active=?, password_hash=? WHERE id=?", (role, active, new_hash, uid))
+        changes = {k: [u[k], v] for k, v in (("role", role), ("active", active)) if u[k] != v}
+        if new_hash != u["password_hash"]:
+            changes["password"] = "changed"
+        if changes:
+            audit(db, "user", uid, "update", u["username"], **changes)
         if uid == g.user["id"] and new_hash != u["password_hash"]:
             session["ph"] = new_hash[-16:]
         return jsonify(ok=True)

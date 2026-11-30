@@ -1,0 +1,4 @@
+qrcode-generator 1.4.4 (static/vendor/qrcode-generator.js)
+Copyright (c) 2009 Kazuhiko Arase
+Licensed under the MIT license: https://opensource.org/licenses/MIT
+Used to draw the QR codes on printed labels.

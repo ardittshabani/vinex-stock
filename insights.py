@@ -51,7 +51,9 @@ def _classify_abc(items):
         i["abc"] = "A" if before < 0.8 else "B" if before < 0.95 else "C"
 
 
-def compute(db, stock, lead_days=14, window=90, today=None):
+def compute(db, stock, lead_days=14, window=90, today=None, supplier_lead=None):
+    """supplier_lead: {supplier_id: {"days", "source"}}. A product with a main supplier uses that supplier's
+    lead time (its real one once it has delivered orders in full); the others use lead_days."""
     today = today or date.today()
     start = today - timedelta(days=window - 1)
     s_iso = start.isoformat()
@@ -83,8 +85,10 @@ def compute(db, stock, lead_days=14, window=90, today=None):
         position = on_hand + on_order              # what reorder decisions look at, so an order is not placed twice
         cost = s["unit_cost"]
 
-        safety = Z_95 * sd * math.sqrt(lead_days)
-        rop = mean * lead_days + safety
+        sl = (supplier_lead or {}).get(s.get("supplier_id"))
+        lead, lead_source = (sl["days"], sl["source"]) if sl else (lead_days, "default")
+        safety = Z_95 * sd * math.sqrt(lead)
+        rop = mean * lead + safety
         cover = max(on_hand, 0) / mean if mean > 0 else None
         order_up_to = rop + mean * ORDER_CYCLE_DAYS
         order_qty = round_up(order_up_to - position) if mean > 0 and position <= rop else 0
@@ -113,7 +117,8 @@ def compute(db, stock, lead_days=14, window=90, today=None):
         spark = ([0] * max(0, 30 - n) + daily)[-30:]
         items.append({
             "id": s["id"], "sku": s["sku"], "name": s["name"], "category": s["category"], "unit": s["unit"],
-            "on_hand": on_hand, "on_order": on_order, "min_stock": s["min_stock"], "unit_cost": cost,
+            "on_hand": on_hand, "on_order": on_order, "lead_days": lead, "lead_source": lead_source,
+            "supplier_id": s.get("supplier_id"), "min_stock": s["min_stock"], "unit_cost": cost,
             "avg_daily": round(mean, 2), "cover_days": None if cover is None else round(cover),
             "stockout_date": None if cover is None or cover > 730 else (today + timedelta(days=int(cover))).isoformat(),
             "safety_stock": round(safety), "reorder_point": round(rop), "order_qty": order_qty,
@@ -214,7 +219,7 @@ def material_requirements(items, lead_days):
                           "need_now": round(p["order_qty"] * f, 1), "forecast_30d": round(daily * 30),
                           "need_30d": round(daily * 30 * f, 1)})
         on_hand = max(m["on_hand"], 0) + (m.get("on_order") or 0)   # material already ordered counts too
-        needed_by_arrival = now + per_day * lead_days
+        needed_by_arrival = now + per_day * (m.get("lead_days") or lead_days)   # the material's own supplier lead time
         if per_day == 0 and now == 0:
             status, order = "no_demand", 0
         elif on_hand < needed_by_arrival:
@@ -249,7 +254,8 @@ def _month_ends(today, months):
 def value_and_turnover(db, products, window=90, months=12, today=None):
     """Stock value over time (valued at today's unit cost) and inventory turnover.
 
-    Turnover = value issued in the window / average stock value in the window, scaled to a year.
+    Month-end values use the cost each product had at that date (cost_history), so they no longer move
+    when a cost changes today. Turnover = value issued in the window / average stock value in the window, scaled to a year.
     Days of inventory = average stock value / value issued per day.
     """
     today = today or date.today()
@@ -267,6 +273,22 @@ def value_and_turnover(db, products, window=90, months=12, today=None):
         """SELECT product_id, date(created_at) AS d, SUM(qty) AS q FROM movements
            WHERE date(created_at) > ? AND date(created_at) <= ? GROUP BY product_id, d ORDER BY d""",
         (first_end.isoformat(), today.isoformat())).fetchall()
+    history = {}
+    for r in db.execute("SELECT product_id, date(created_at) AS d, cost FROM cost_history ORDER BY created_at, id"):
+        history.setdefault(r["product_id"], []).append((r["d"], r["cost"]))
+
+    def cost_at(pid, day):
+        """Cost on that day: the last recorded change on or before it, else the oldest known, else today's."""
+        h = history.get(pid)
+        if not h:
+            return costed[pid]["unit_cost"]
+        c = h[0][1]
+        for d, v in h:
+            if d > day:
+                break
+            c = v
+        return c
+
     bal = dict(before)
     series, k = [], 0
     for i, end in enumerate(ends):
@@ -278,7 +300,7 @@ def value_and_turnover(db, products, window=90, months=12, today=None):
         for pid, q in bal.items():
             if pid in costed and q > 0:
                 c = cat(costed[pid])
-                by_cat[c] = by_cat.get(c, 0) + q * costed[pid]["unit_cost"]
+                by_cat[c] = by_cat.get(c, 0) + q * cost_at(pid, end.isoformat())
         series.append({"date": end.isoformat(), "total": round(sum(by_cat.values()), 2),
                        "by_category": {c: round(v, 2) for c, v in by_cat.items()}})
 

@@ -169,7 +169,7 @@
   .polines { width:100%; border-collapse:collapse; margin-bottom:8px; }
   .polines th { text-align:left; font-size:10.5px; color:var(--muted); font-weight:500; padding:0 6px 4px 0; }
   .polines td { padding:0 6px 6px 0; vertical-align:top; } .polines td:last-child { padding-right:0; width:28px; }
-  .polines input { width:100%; min-width:0; } .polines .q { width:110px; } .polines .c { width:100px; }
+  .polines input, .polines select { width:100%; min-width:0; } .polines .q { width:110px; } .polines .c { width:100px; }
   .polines .sub { font-size:10px; color:var(--muted); margin-top:2px; }
   .late { color:var(--out); font-weight:500; }
   svg.i.sm { width:11px; height:11px; vertical-align:-1px; }
@@ -383,6 +383,8 @@ const ICONS = {
   truck: '<path d="M2.5 6h11v10h-11zM13.5 9.5h4l3 3.5V16h-7"/><circle cx="6.5" cy="17.5" r="1.7"/><circle cx="17" cy="17.5" r="1.7"/>',
   doc: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
   disk: '<ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/>',
+  tag: '<path d="M3.5 12.5 12 4h7.5v7.5L11 20z"/><circle cx="15.5" cy="8.5" r="1.4"/>',
+  wrench: '<path d="M14.5 6.5a4 4 0 0 0 5 5l-8.5 8.5a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1-2-2z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/>',
   history: '<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/><path d="M12 8v4l3 2"/>',
   person: '<circle cx="12" cy="8" r="3.6"/><path d="M5 20c.9-3.8 3.6-5.8 7-5.8s6.1 2 7 5.8"/>',
@@ -426,6 +428,7 @@ const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','
               ['an-overview','Përmbledhja','insights','Analitika'],['an-product','Analiza e artikullit','trend','Analitika'],
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
               ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
+              ['costing','Kostot standarde','coins','Kostot'],['pricelist','Lista e çmimeve','tag','Kostot'],['operations','Operacionet dhe tarifat','wrench','Kostot'],
               ['purchases','Porositë e blerjes','doc','Blerjet'],['suppliers','Furnitorët','truck','Blerjet'],
               ['users','Përdoruesit','users','Administrimi'],['backups','Kopjet rezervë','disk','Administrimi'],
               ['settings','Cilësimet','gear','Administrimi'],['audit','Historiku i ndryshimeve','history','Administrimi']];
@@ -434,7 +437,7 @@ const PHONE_TABS = ['dashboard', 'stock', 'an-overview', 'movements'];
 const isAdmin = () => state.user?.role === 'admin';
 const canMove = () => ['admin', 'staff'].includes(state.user?.role);
 const KIND_LABEL = { IN:'Pranim', OUT:'Dalje', ADJUST:'Inventarizim', TRANSFER_IN:'Transferim hyrje', TRANSFER_OUT:'Transferim dalje' };
-const ROLE_LABEL = { admin:'Administrator', staff:'Magazinier', viewer:'Vetëm lexim' };
+const ROLE_LABEL = { admin:'Administrator', staff:'Magazinier', engineer:'Inxhinier', viewer:'Vetëm lexim' };
 
 /* ---------- shell ---------- */
 function renderWho() {
@@ -1217,13 +1220,13 @@ async function viewUsers() {
       <tr><td><span class="strong">${esc(u.username)}</span>${u.id === state.user.id ? ' <span class="muted small">(you)</span>' : ''}</td><td data-label="Roli">${ROLE_LABEL[u.role] || esc(u.role)}</td>
       <td data-label="Statusi">${u.active ? '<span class="pill ok">Aktiv</span>' : '<span class="pill off">I bllokuar</span>'}</td><td data-label="Krijuar" class="muted small">${esc(when(u.created_at))}</td>
       <td class="rowacts"><button class="link" onclick="userDialog(${u.id})">Ndrysho</button></td></tr>`).join('')}</tbody></table></section>
-    <p class="muted small">Administratori: gjithçka, përfshirë artikujt, lokacionet, importet dhe përdoruesit. Magazinieri: sheh gjithçka dhe regjistron lëvizje. Vetëm lexim: sheh gjithçka.</p>`;
+    <p class="muted small">Administratori: gjithçka, përfshirë artikujt, lokacionet, importet dhe përdoruesit. Magazinieri: sheh gjithçka dhe regjistron lëvizje. Inxhinieri: sheh gjithçka dhe propozon normat teknike dhe çmimet, që i miraton administratori. Vetëm lexim: sheh gjithçka.</p>`;
 }
 function userDialog(id) {
   const u = state.users.find(x => x.id === id) || { role: 'staff', active: 1 };
   openDialog(`<form><h2>${id ? 'Ndrysho përdoruesin' : 'Përdorues i ri'}</h2>
     <div class="field"><label>Emri i përdoruesit</label><input name="username" required minlength="3" maxlength="32" autocapitalize="none" value="${esc(u.username)}" ${id ? 'disabled' : ''}></div>
-    <div class="field"><label>Roli</label><select name="role">${['admin', 'staff', 'viewer'].map(r => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${ROLE_LABEL[r]}</option>`).join('')}</select></div>
+    <div class="field"><label>Roli</label><select name="role">${['admin', 'staff', 'engineer', 'viewer'].map(r => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${ROLE_LABEL[r]}</option>`).join('')}</select></div>
     <div class="field"><label>${id ? 'Fjalëkalimi i ri (lëreni bosh për ta mbajtur aktualin)' : 'Fjalëkalimi (së paku 8 karaktere)'}</label><input name="password" type="password" autocomplete="new-password" minlength="8" ${id ? '' : 'required'}></div>
     ${id ? `<div class="field row"><input type="checkbox" name="active" id="uact" ${u.active ? 'checked' : ''}><label for="uact">Mund të kyçet</label></div>` : ''}
     <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj përdoruesin</button></div></form>`,
@@ -1933,6 +1936,10 @@ async function viewSettings() {
       <div class="field row"><input type="checkbox" id="erral" ${on('error_alerts')}><label for="erral">Njoftim kur serveri ka një gabim të papritur</label></div>
       <div class="field" style="max-width:200px"><label>Dërgo pas orës</label><input name="alert_hour" type="number" min="0" max="23" step="1" value="${esc(s.alert_hour)}"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary">Ruaj</button><button type="button" class="btn" id="ntest">Dërgo provë</button><button type="button" class="btn" id="nweek">Dërgo raportin javor tani</button><button type="button" class="btn" id="nprev">Shiko raportin</button></div></form></section>
+    <section class="panel"><div class="ph"><h2>Kostot dhe çmimet</h2></div><form id="setcost">
+      <div class="two"><div class="field"><label>Toleranca: shëno artikujt kur kostoja reale ose norma sot ndryshon mbi %</label><input name="cost_tolerance_pct" type="number" min="0" step="any" value="${esc(s.cost_tolerance_pct)}"></div>
+        <div class="field"><label>Marzha e parazgjedhur për listat e çmimeve, %</label><input name="default_margin_pct" type="number" min="0" max="90" step="any" value="${esc(s.default_margin_pct)}"></div></div>
+      <button class="btn primary">Ruaj</button></form></section>
     <section class="panel"><div class="ph"><h2>Prodata</h2></div>
       <p>Sinkronizimi automatik pret dokumentacionin e API-së së Prodata. Deri atëherë: shkarkoni lëvizjet që nuk janë futur ende në Prodata, futini atje, pastaj shënojini si të futura.</p>
       <dl class="kv"><dt>Pa u futur në Prodata</dt><dd><b>${fmt(d.prodata_pending)}</b> lëvizje</dd></dl>
@@ -1943,6 +1950,7 @@ async function viewSettings() {
   </div>`;
   const save = async body => { try { await api('/admin/settings', { method: 'PUT', body }); toast('Cilësimet u ruajtën'); state.baseAt = 0; await loadBase(true); } catch (e) { toast(e.message); } };
   $('#setcount').onsubmit = e => { e.preventDefault(); const f = e.target; save({ blind_counts: $('#blind').checked, approval_value: f.approval_value.value, approval_pct: f.approval_pct.value }); };
+  $('#setcost').onsubmit = e => { e.preventDefault(); save({ cost_tolerance_pct: e.target.cost_tolerance_pct.value, default_margin_pct: e.target.default_margin_pct.value }); };
   $('#setnotify').onsubmit = e => { e.preventDefault(); save({ daily_alerts: $('#daily').checked, weekly_report: $('#weekly').checked, error_alerts: $('#erral').checked, alert_hour: e.target.alert_hour.value }); };
   const send = what => async e => {
     e.target.disabled = true;
@@ -1964,8 +1972,8 @@ async function viewSettings() {
 
 /* ---------- change log (admin) ---------- */
 const ENTITY = { product: 'Artikull', user: 'Përdorues', location: 'Lokacion', supplier: 'Furnitor', purchase_order: 'Porosi blerjeje', customer: 'Klient',
-  settings: 'Cilësimet', stocktake: 'Numërim', certificate: 'Certifikatë', import: 'Import', backup: 'Kopje rezervë', notify: 'Njoftim', prodata: 'Prodata' };
-const ACTION = { create: 'krijoi', update: 'ndryshoi', delete: 'fshiu', status: 'ndryshoi statusin', approve: 'miratoi', reject: 'refuzoi', upload: 'ngarkoi',
+  settings: 'Cilësimet', stocktake: 'Numërim', norm: 'Normë teknike', price: 'Çmim shitjeje', operation: 'Operacion', certificate: 'Certifikatë', import: 'Import', backup: 'Kopje rezervë', notify: 'Njoftim', prodata: 'Prodata' };
+const ACTION = { propose: 'propozoi', create: 'krijoi', update: 'ndryshoi', delete: 'fshiu', status: 'ndryshoi statusin', approve: 'miratoi', reject: 'refuzoi', upload: 'ngarkoi',
   password: 'ndryshoi fjalëkalimin', products: 'importoi artikujt', 'opening-stock': 'importoi stokun fillestar', test: 'dërgoi provë', report: 'dërgoi raportin', 'mark-synced': 'shënoi si të futura' };
 state.auQ = ''; state.auE = '';
 async function viewAudit() {
@@ -1988,11 +1996,228 @@ async function viewAudit() {
   await load();
 }
 
+/* ---------- standard cost from engineering norms, selling prices ---------- */
+const canPropose = () => ['admin', 'engineer'].includes(state.user?.role);
+const CHARGE = { hour: ['€/orë', 'orë për 1.000'], kg: ['€/kg', 'shumëzues (1)'], per1000: ['€ për 1.000', 'shumëzues (1)'] };
+/* fasteners cost fractions of a cent per piece, so pieces are shown per 1,000; kg and m per unit */
+const ucost = (v, unit) => v == null ? '—' : unit === 'pcs' ? `${money(v * 1000)}<span class="unit">/1.000</span>`
+  : `${fmt4(v)} €<span class="unit">/${esc(UNIT(unit))}</span>`;
+const fmt4 = n => Number(n).toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+const pctPill = (v, tol) => v == null ? '<span class="muted">—</span>' : `<span class="${Math.abs(v) > tol ? 'late' : 'muted'}">${v > 0 ? '+' : ''}${fmt(v)}%</span>`;
+const priceFromMargin = (cost, m, unit) => cost == null || !(m >= 0 && m < 95) ? null : +(cost / (1 - m / 100)).toFixed(unit === 'pcs' ? 4 : 2);
+const marginOf = (price, cost) => !price || cost == null ? null : Math.round((price - cost) / price * 1000) / 10;
+state.costFilter = 'all';
+
+async function viewCosting() {
+  const [d, pend] = await Promise.all([api('/costing'), api('/costing/pending')]), s = d.summary, tol = d.tolerance_pct;
+  const filt = { all: () => true, none: r => !r.norm_id, off: r => r.off || r.drifted, pending: r => r.pending_norm }[state.costFilter];
+  const list = d.products.filter(filt);
+  $('#view').innerHTML = phead('Kostot standarde', 'Kostoja e prodhimit sipas normave teknike, krahasuar me koston reale', `<a class="btn" href="/api/export/costing.csv">${icon('download')}Shkarko CSV</a>`) + `
+    <div class="strip" style="--n:4">
+      <div><div class="v">${s.with_norm} / ${s.products}</div><div class="l">Artikuj me normë të miratuar</div></div>
+      <div class="${s.pending ? 'warn' : ''}"><div class="v">${pend.norms.length + pend.prices.length}</div><div class="l">Presin miratim (${pend.norms.length} norma, ${pend.prices.length} çmime)</div></div>
+      <div class="${s.off ? 'bad' : ''}"><div class="v">${s.off}</div><div class="l">Kostoja reale larg standardit (më shumë se ${fmt(tol)}%)</div></div>
+      <div class="${s.drifted ? 'warn' : ''}"><div class="v">${s.drifted}</div><div class="l">Norma me çmimet e sotme ndryshon mbi ${fmt(tol)}%: rishikoni</div></div>
+    </div>
+    ${pend.norms.length ? `<section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Norma që presin miratim</h2></div><div class="tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th>Propozuar nga</th><th class="num">Kostoja tani</th><th class="num">Kostoja e re</th><th class="num">Ndryshimi</th><th></th></tr></thead><tbody>
+      ${pend.norms.map(n => `<tr><td><div class="sku">${esc(n.sku)}</div><div class="sub">${esc(n.name)}${n.note ? ' · ' + esc(n.note) : ''}</div></td>
+        <td data-label="Propozuar nga" class="small">${esc(n.proposed_by)}, ${esc(when(n.proposed_at))}</td>
+        <td data-label="Kostoja tani" class="num">${ucost(n.standard_cost, n.unit)}</td><td data-label="Kostoja e re" class="num strong">${ucost(n.cost, n.unit)}</td>
+        <td data-label="Ndryshimi" class="num">${n.standard_cost ? chg((n.cost - n.standard_cost) / n.standard_cost * 100) : '<span class="tag">e parë</span>'}</td>
+        <td class="rowacts"><button class="link" onclick="normDialog(${n.product_id})">${isAdmin() ? 'Shqyrto' : 'Shiko'}</button></td></tr>`).join('')}</tbody></table></div></section>` : ''}
+    <div class="filters"><div class="seg" role="group">${[['all', 'Të gjithë'], ['none', 'Pa normë'], ['off', 'Larg standardit'], ['pending', 'Presin miratim']].map(([k, l]) => `<button data-cf="${k}" class="${state.costFilter === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+    <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th class="num">Standarde</th><th class="num">Sipas normës sot</th><th class="num">Kostoja reale</th><th class="num">Çmimi i shitjes</th><th>Norma</th><th></th></tr></thead><tbody>
+      ${list.map(r => `<tr><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
+        <td data-label="Standarde" class="num strong">${ucost(r.standard_cost, r.unit)}</td>
+        <td data-label="Sipas normës sot" class="num">${ucost(r.today_cost, r.unit)}<div class="sub">${pctPill(r.drift_pct, tol)}</div></td>
+        <td data-label="Kostoja reale" class="num" title="Mesatarja e çmimeve të blerjes / pranimit">${ucost(r.actual_cost, r.unit)}<div class="sub">${pctPill(r.variance_pct, tol)}</div></td>
+        <td data-label="Çmimi i shitjes" class="num">${ucost(r.sell_price, r.unit)}${r.margin_pct != null ? `<div class="sub">marzha ${fmt(r.margin_pct)}%</div>` : ''}</td>
+        <td data-label="Norma">${r.pending_norm ? '<span class="pill low">Pret miratim</span>' : r.norm_id ? `<span class="pill ok">Miratuar</span><div class="sub">${dmy(r.norm_approved_at)}</div>` : '<span class="pill off">Pa normë</span>'}</td>
+        <td class="rowacts"><button class="link" onclick="normDialog(${r.id})">${canPropose() ? (r.norm_id ? 'Norma' : 'Shto normë') : 'Shiko'}</button></td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty"><b>Asgjë këtu</b>Provoni një filtër tjetër.</div>'}</section>
+    <details class="how"><summary>Si llogaritet</summary><ul>
+      <li><b>Norma</b> (nga inxhinierët): lënda e parë për 1.000 njësi plus skrapi, operacionet (orë makine, veshje për kg, paketim për 1.000) dhe shpenzimet e përgjithshme. Administratori e miraton para se të vlejë.</li>
+      <li><b>Standarde</b> është kostoja e normës në momentin e miratimit. <b>Sipas normës sot</b> e rillogarit me koston e sotme të lëndës dhe tarifat e sotme: kur ndryshon mbi ${fmt(tol)}%, norma duhet rishikuar.</li>
+      <li><b>Kostoja reale</b> është mesatarja e çmimeve të pranimeve. Diferenca me standardin tregon ku blerja ose prodhimi kushton më shumë se norma.</li>
+      <li>Copët shfaqen për 1.000 copë. Toleranca dhe marzha e parazgjedhur ndryshohen te Cilësimet.</li></ul></details>`;
+  $$('[data-cf]').forEach(b => b.onclick = () => { state.costFilter = b.dataset.cf; viewCosting(); });
+}
+
+async function normDialog(pid) {
+  const [d, ops] = await Promise.all([api('/costing/product/' + pid), api('/costing/operations')]);
+  const p = d.product, cur = d.pending || d.approved;
+  const mat = state.products.find(x => x.id === p.material_id);
+  const base = cur || { material_sku: mat?.sku || '', material_per_1000: p.material_per_1000, scrap_pct: 3, overhead_pct: 10, kg_per_1000: p.kg_per_1000, operations: [] };
+  const activeOps = ops.filter(o => o.active || base.operations.some(x => x.operation_id === o.id));
+  const opRow = o => `<tr><td><select name="op">${'<option value="">—</option>' + activeOps.map(x => `<option value="${x.id}" ${x.id === o.operation_id ? 'selected' : ''}>${esc(x.name)} (${fmt4(x.rate)} ${CHARGE[x.charge][0]})</option>`).join('')}</select></td>
+    <td class="q"><input name="opq" type="number" step="any" min="0" value="${o.qty ?? ''}"><div class="sub" data-hint></div></td><td class="c"></td>
+    <td><button type="button" class="btn" data-rm aria-label="Hiq">&times;</button></td></tr>`;
+  const ro = !canPropose();
+  const pendingBox = d.pending ? `<div class="note"><b>Pret miratim</b>: propozuar nga ${esc(d.pending.proposed_by)}, ${esc(when(d.pending.proposed_at))}${d.pending.note ? ` · "${esc(d.pending.note)}"` : ''}.
+      Kostoja e propozuar ${ucost(d.pending.today.total, p.unit)}${d.approved ? `, e miratuara ${ucost(p.standard_cost, p.unit)}` : ''}.
+      ${isAdmin() ? `<div style="margin-top:8px;display:flex;gap:8px"><button type="button" class="btn primary" data-napp>Mirato propozimin</button><button type="button" class="btn" data-nrej>Refuzo</button></div>` : ''}</div>` : '';
+  const { form } = openDialog(`<form><h2>Norma teknike · ${esc(p.sku)}</h2>
+    <p class="muted" style="margin:-6px 0 10px">${esc(p.name)} · kostoja për ${p.unit === 'pcs' ? '1.000 copë' : '1 ' + esc(UNIT(p.unit))}. ${d.approved ? `Norma e miratuar: ${esc(when(d.approved.decided_at))} nga ${esc(d.approved.decided_by)}, standardi ${ucost(p.standard_cost, p.unit)}.` : 'Ende pa normë të miratuar.'}</p>
+    ${pendingBox}
+    <fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
+    <div class="two"><div class="field"><label>Lënda e parë (shifra)</label><input name="material_sku" list="nmats" autocomplete="off" value="${esc(base.material_sku || '')}" placeholder="p.sh. RM-10B21-8">
+        <datalist id="nmats">${state.products.filter(x => x.id !== p.id && x.active).map(x => `<option value="${esc(x.sku)}">${esc(x.name)}</option>`).join('')}</datalist></div>
+      <div class="field"><label id="nperl">Lënda për 1.000</label><input name="material_per_1000" type="number" step="any" min="0" value="${base.material_per_1000 ?? ''}"></div></div>
+    <div class="two"><div class="field"><label>Skrapi %</label><input name="scrap_pct" type="number" step="any" min="0" max="100" value="${base.scrap_pct ?? 0}"></div>
+      <div class="field"><label>Shpenzime të përgjithshme %</label><input name="overhead_pct" type="number" step="any" min="0" value="${base.overhead_pct ?? 0}"></div></div>
+    ${p.unit === 'pcs' ? `<div class="field"><label>Pesha e 1.000 copëve, kg (për operacionet që llogariten për kg)</label><input name="kg_per_1000" type="number" step="any" min="0" value="${base.kg_per_1000 ?? p.kg_per_1000 ?? ''}"></div>` : ''}
+    <table class="polines"><thead><tr><th>Operacioni</th><th>Sasia</th><th></th><th></th></tr></thead><tbody id="nops">${(base.operations.length ? base.operations : [{}]).map(opRow).join('')}</tbody></table>
+    ${activeOps.length ? `<button type="button" class="btn" id="nadd">${icon('plus')}Shto operacion</button>` : `<p class="muted small">Ende pa operacione. ${isAdmin() ? 'Shtojini te Operacionet dhe tarifat.' : 'Administratori i shton te Operacionet dhe tarifat.'}</p>`}
+    <div class="field" style="margin-top:10px"><label>Shënim për miratuesin</label><input name="note" placeholder="p.sh. matur në linjën 2, nëntor 2026"></div>
+    </fieldset>
+    <div id="nprev" style="margin-top:6px"></div>
+    ${d.history.length > 1 ? `<details class="how"><summary>Versionet (${d.history.length})</summary><ul>${d.history.map(h => `<li>${esc(when(h.proposed_at))} · ${esc(h.proposed_by)} · ${{ proposed: 'pret miratim', approved: 'e miratuar', rejected: 'refuzuar', superseded: 'zëvendësuar' }[h.status]} · ${ucost(h.cost_at_approval ?? h.cost, p.unit)}${h.decision_note ? ` · "${esc(h.decision_note)}"` : ''}</li>`).join('')}</ul></details>` : ''}
+    <div class="actions"><button type="button" class="btn" data-cancel>${ro ? 'Mbyll' : 'Anulo'}</button>${ro ? '' : `<button class="btn ${isAdmin() ? '' : 'primary'}" value="propose">Dërgo për miratim</button>${isAdmin() ? '<button class="btn primary" value="approve">Ruaj dhe mirato</button>' : ''}`}</div></form>`,
+    async (v, f, btn) => {
+      const r = await api('/costing/norms', { method: 'POST', body: { ...payload(), note: v.note, approve: btn?.value === 'approve' } });
+      toast(btn?.value === 'approve' ? 'Norma u miratua' : 'Norma u dërgua për miratim');
+      if (r.problems?.length) toast(r.problems.join('; '));
+    });
+  wideDialog();
+  const body = $('#nops', form);
+  const payload = () => ({ product_id: p.id, material_sku: form.material_sku.value, material_per_1000: form.material_per_1000.value,
+    scrap_pct: form.scrap_pct.value, overhead_pct: form.overhead_pct.value, kg_per_1000: form.kg_per_1000?.value || null,
+    operations: $$('tr', body).map(tr => ({ operation_id: $('[name=op]', tr).value, qty: $('[name=opq]', tr).value })).filter(o => o.operation_id) });
+  const hints = () => $$('tr', body).forEach(tr => { const o = ops.find(x => x.id === +$('[name=op]', tr).value); $('[data-hint]', tr).textContent = o ? CHARGE[o.charge][1] : ''; });
+  const matLabel = () => { const m = state.products.find(x => x.sku.toLowerCase() === form.material_sku.value.trim().toLowerCase()); $('#nperl').textContent = `${m ? UNIT(m.unit) : 'Lënda'} për 1.000 ${UNIT(p.unit)}`; };
+  let tm;
+  const preview = () => { clearTimeout(tm); tm = setTimeout(async () => {
+    const el = $('#nprev'); if (!el) return;
+    try {
+      const r = await api('/costing/preview', { method: 'POST', body: payload() });
+      const k = p.unit === 'pcs' ? 1000 : 1, per = p.unit === 'pcs' ? '1.000 copë' : UNIT(p.unit);
+      el.innerHTML = `<div class="panel tablewrap"><table><thead><tr><th>Kostoja për ${per}</th><th>Baza</th><th class="num">€</th></tr></thead><tbody>
+        ${r.lines.map(l => `<tr><td>${esc(l.name)}</td><td class="small muted">${esc(l.basis)}</td><td class="num">${fmt4(l.amount * k)}</td></tr>`).join('')}
+        <tr><td class="strong">Gjithsej</td><td class="small">${p.standard_cost != null ? `standardi tani ${ucost(p.standard_cost, p.unit)} · ` : ''}reale ${ucost(p.unit_cost, p.unit)}</td><td class="num strong">${r.total != null ? fmt4(r.total * k) : '—'}</td></tr></tbody></table></div>
+        ${r.problems.length ? `<div class="err" style="margin-top:8px">${r.problems.map(esc).join('<br>')}</div>` : ''}`;
+    } catch (e) { el.innerHTML = `<div class="hint">${esc(e.message)}</div>`; }
+  }, 250); };
+  form.addEventListener('input', () => { hints(); matLabel(); preview(); });
+  form.addEventListener('change', () => { hints(); preview(); });
+  body.addEventListener('click', e => { if (e.target.closest('[data-rm]') && $$('tr', body).length > 1) { e.target.closest('tr').remove(); preview(); } });
+  $('#nadd', form)?.addEventListener('click', () => { body.insertAdjacentHTML('beforeend', opRow({})); hints(); });
+  const decide = action => async () => {
+    const note = action === 'reject' ? prompt('Arsyeja e refuzimit (shkon te inxhinieri):') : '';
+    if (note === null) return;
+    try { await api(`/costing/norms/${d.pending.id}/${action}`, { method: 'POST', body: { note } }); $('#dlg').close(); toast(action === 'approve' ? 'Norma u miratua' : 'Norma u refuzua'); show(); }
+    catch (e) { toast(e.message); }
+  };
+  $('[data-napp]', form)?.addEventListener('click', decide('approve'));
+  $('[data-nrej]', form)?.addEventListener('click', decide('reject'));
+  hints(); matLabel(); preview();
+}
+
+async function viewPricelist() {
+  const [d, pend] = await Promise.all([api('/costing'), api('/costing/pending')]);
+  const cats = [...new Set(d.products.map(r => r.category).filter(Boolean))].sort();
+  state.plCat ??= '';
+  const list = d.products.filter(r => !state.plCat || r.category === state.plCat);
+  const basis = r => r.standard_cost ?? r.actual_cost;
+  $('#view').innerHTML = phead('Lista e çmimeve', 'Çmimet e shitjes nga kostoja standarde dhe marzha', (canPropose() ? `<button class="btn primary" id="plmargin">${icon('plus')}Propozo nga marzha</button>` : '') + ` <a class="btn" href="/api/export/pricelist.csv">${icon('download')}Shkarko listën (CSV)</a>`) + `
+    ${pend.prices.length ? `<section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Çmime që presin miratim (${pend.prices.length})</h2>
+        ${isAdmin() ? '<div style="display:flex;gap:10px"><button class="link" id="plall">Zgjidh të gjitha</button><button class="link" data-pd="approve">Mirato të zgjedhurat</button><button class="link" data-pd="reject">Refuzo të zgjedhurat</button></div>' : ''}</div>
+      <div class="tablewrap"><table class="cards"><thead><tr>${isAdmin() ? '<th></th>' : ''}<th>Artikulli</th><th class="num">Tani</th><th class="num">I propozuar</th><th class="num">Marzha</th><th>Nga</th></tr></thead><tbody>
+      ${pend.prices.map(x => `<tr>${isAdmin() ? `<td><input type="checkbox" data-pp="${x.id}" aria-label="Zgjidh"></td>` : ''}<td><div class="sku">${esc(x.sku)}</div><div class="sub">${esc(x.name)}${x.note ? ' · ' + esc(x.note) : ''}</div></td>
+        <td data-label="Tani" class="num muted">${ucost(x.old_price, x.unit)}</td><td data-label="I propozuar" class="num strong">${ucost(x.price, x.unit)}${x.old_price ? `<div class="sub">${chg((x.price - x.old_price) / x.old_price * 100)}</div>` : ''}</td>
+        <td data-label="Marzha" class="num">${x.margin_pct != null ? fmt(x.margin_pct) + '%' : '—'}</td><td data-label="Nga" class="small">${esc(x.proposed_by)}, ${esc(when(x.proposed_at))}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+    <div class="filters"><label class="check">Kategoria <select id="plcat"><option value="">Të gjitha</option>${cats.map(c => `<option ${state.plCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+    <section class="panel tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th class="num">Kostoja</th><th class="num">Çmimi i shitjes</th><th class="num">Marzha</th><th>Pret miratim</th><th></th></tr></thead><tbody>
+      ${list.map(r => `<tr><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td>
+        <td data-label="Kostoja" class="num">${ucost(basis(r), r.unit)}<div class="sub">${r.standard_cost != null ? 'standarde' : r.actual_cost != null ? 'reale, pa normë' : ''}</div></td>
+        <td data-label="Çmimi i shitjes" class="num strong">${ucost(r.sell_price, r.unit)}</td>
+        <td data-label="Marzha" class="num ${r.margin_pct != null && r.margin_pct < 10 ? 'late' : ''}">${r.margin_pct != null ? fmt(r.margin_pct) + '%' : '—'}</td>
+        <td data-label="Pret miratim">${r.pending_price ? `${ucost(r.pending_price.price, r.unit)} <span class="muted small">${fmt(r.pending_price.margin_pct ?? 0)}%</span>` : ''}</td>
+        <td class="rowacts">${canPropose() ? `<button class="link" data-pe="${r.id}">Ndrysho</button>` : ''}</td></tr>`).join('')}</tbody></table></section>
+    <p class="muted small">Marzha është pjesë e çmimit: çmimi = kostoja ÷ (1 − marzha). Me kosto standarde 49,10 € dhe marzhë 25%, çmimi është 65,47 € për 1.000 copë. Çmimet e propozuara vlejnë pasi t'i miratojë administratori.</p>`;
+  $('#plcat').onchange = e => { state.plCat = e.target.value; viewPricelist(); };
+  $('#plmargin')?.addEventListener('click', () => marginDialog(list.filter(r => basis(r) != null), d.default_margin_pct));
+  $$('[data-pe]').forEach(b => b.onclick = () => priceDialog(d.products.find(r => r.id === +b.dataset.pe)));
+  $('#plall')?.addEventListener('click', () => $$('[data-pp]').forEach(c => c.checked = true));
+  $$('[data-pd]').forEach(b => b.onclick = async () => {
+    const ids = $$('[data-pp]:checked').map(c => +c.dataset.pp);
+    if (!ids.length) { toast('Zgjidhni çmimet'); return; }
+    const note = b.dataset.pd === 'reject' ? prompt('Arsyeja e refuzimit:') : '';
+    if (note === null) return;
+    try { const r = await api('/costing/prices/decide', { method: 'POST', body: { ids, action: b.dataset.pd, note } }); toast(`${r.done} çmime ${b.dataset.pd === 'approve' ? 'u miratuan' : 'u refuzuan'}`); show(true); }
+    catch (e) { toast(e.message); }
+  });
+}
+function priceDialog(r) {
+  const k = r.unit === 'pcs' ? 1000 : 1, cost = r.standard_cost ?? r.actual_cost;
+  const { form } = openDialog(`<form><h2>Çmimi i shitjes · ${esc(r.sku)}</h2>
+    <p class="muted" style="margin:-6px 0 12px">${esc(r.name)}. Kostoja ${r.standard_cost != null ? 'standarde' : 'reale'} ${ucost(cost, r.unit)}, çmimi tani ${ucost(r.sell_price, r.unit)}.</p>
+    <div class="two"><div class="field"><label>Çmimi në € për ${r.unit === 'pcs' ? '1.000 copë' : esc(UNIT(r.unit))}</label><input name="price" type="number" step="any" min="0" required value="${r.sell_price != null ? +(r.sell_price * k).toFixed(4) : ''}"></div>
+      <div class="field"><label>Ose marzha %</label><input id="pmar" type="number" step="any" min="0" max="90" value="${r.margin_pct ?? ''}"></div></div>
+    <div class="field"><label>Shënim</label><input name="note" placeholder="p.sh. lista 2027"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn ${isAdmin() ? '' : 'primary'}" value="propose">Dërgo për miratim</button>${isAdmin() ? '<button class="btn primary" value="approve">Ruaj dhe mirato</button>' : ''}</div></form>`,
+    async (v, f, btn) => {
+      await api('/costing/prices', { method: 'POST', body: { approve: btn?.value === 'approve', items: [{ product_id: r.id, price: +v.price / k, note: v.note }] } });
+      toast(btn?.value === 'approve' ? 'Çmimi u ruajt' : 'Çmimi u dërgua për miratim');
+    });
+  form.price.oninput = () => { const m = marginOf(+form.price.value / k, cost); $('#pmar').value = m ?? ''; };
+  $('#pmar').oninput = e => { const p = priceFromMargin(cost, +e.target.value, r.unit); if (p != null) form.price.value = +(p * k).toFixed(4); };
+}
+function marginDialog(rows, defMargin) {
+  if (!rows.length) { toast('Asnjë artikull me kosto në këtë listë'); return; }
+  const k = u => u === 'pcs' ? 1000 : 1;
+  const { form } = openDialog(`<form><h2>Propozo çmime nga marzha</h2>
+    <p class="muted" style="margin:-6px 0 12px">${rows.length} artikuj me kosto (filtri i kategorisë aplikohet). Çmimi = kostoja standarde (ose reale kur nuk ka normë) ÷ (1 − marzha).</p>
+    <div class="two"><div class="field"><label>Marzha %</label><input name="margin" type="number" min="0" max="90" step="any" value="${defMargin}"></div>
+      <div class="field"><label>Shënim</label><input name="note" value="Lista e çmimeve ${new Date().getFullYear() + 1}"></div></div>
+    <div class="field row"><input type="checkbox" id="mskip" checked><label for="mskip">Mos ndrysho artikujt që kanë tashmë çmim</label></div>
+    <div class="picklist" id="mprev"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn ${isAdmin() ? '' : 'primary'}" value="propose">Dërgo për miratim</button>${isAdmin() ? '<button class="btn primary" value="approve">Ruaj dhe mirato</button>' : ''}</div></form>`,
+    async (v, f, btn) => {
+      const items = pick().map(([r, p]) => ({ product_id: r.id, price: p, note: v.note }));
+      if (!items.length) throw new Error('Asnjë çmim për t\'u propozuar');
+      await api('/costing/prices', { method: 'POST', body: { approve: btn?.value === 'approve', items } });
+      toast(`${items.length} çmime ${btn?.value === 'approve' ? 'u ruajtën' : 'u dërguan për miratim'}`);
+    });
+  const pick = () => rows.filter(r => !$('#mskip').checked || r.sell_price == null)
+    .map(r => [r, priceFromMargin(r.standard_cost ?? r.actual_cost, +form.margin.value, r.unit)]).filter(([, p]) => p);
+  const prev = () => { $('#mprev').innerHTML = pick().map(([r, p]) => `<label><span style="flex:1"><b>${esc(r.sku)}</b> <span class="muted">${esc(r.name)}</span></span><span>${ucost(r.standard_cost ?? r.actual_cost, r.unit)} → <b>${ucost(p, r.unit)}</b></span></label>`).join('') || '<div class="empty">Asnjë artikull.</div>'; };
+  form.addEventListener('input', prev); form.addEventListener('change', prev); prev();
+  wideDialog();
+}
+
+async function viewOperations() {
+  const ops = await api('/costing/operations');
+  $('#view').innerHTML = phead('Operacionet dhe tarifat', 'Hapat e prodhimit dhe sa kushtojnë: përdoren nga normat teknike', isAdmin() ? `<button class="btn primary" onclick="operationDialog()">${icon('plus')}Operacion i ri</button>` : '') + `
+    <section class="panel tablewrap">${ops.length ? `<table class="cards"><thead><tr><th>Operacioni</th><th>Llogaritet</th><th class="num">Tarifa</th><th>Statusi</th><th></th></tr></thead><tbody>
+      ${ops.map(o => `<tr class="${o.active ? '' : 'dim'}"><td><span class="strong">${esc(o.name)}</span>${o.note ? `<div class="sub">${esc(o.note)}</div>` : ''}</td>
+        <td data-label="Llogaritet">${{ hour: 'për orë makine / pune', kg: 'për kg të artikullit', per1000: 'për 1.000 njësi' }[o.charge]}</td>
+        <td data-label="Tarifa" class="num strong">${fmt4(o.rate)} ${CHARGE[o.charge][0]}</td>
+        <td data-label="Statusi">${o.active ? '<span class="pill ok">Aktiv</span>' : '<span class="pill off">Joaktiv</span>'}</td>
+        <td class="rowacts">${isAdmin() ? `<button class="link" onclick="operationDialog(${o.id})">Ndrysho</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>Ende pa operacione</b>Shembuj: Kokëzim (€/orë), Filetim (€/orë), Trajtim termik (€/kg), Zinkim (€/kg), Paketim (€ për 1.000).</div>`}</section>
+    <p class="muted small">Tarifa e ndryshuar vlen menjëherë për "Sipas normës sot"; kostoja standarde ndryshon vetëm kur miratohet sërish norma. Çdo ndryshim regjistrohet te Historiku i ndryshimeve.</p>`;
+  state.operations = ops;
+}
+function operationDialog(id) {
+  const o = (state.operations || []).find(x => x.id === id) || { charge: 'hour', active: 1 };
+  openDialog(`<form><h2>${id ? 'Ndrysho operacionin' : 'Operacion i ri'}</h2>
+    <div class="field"><label>Emri</label><input name="name" required value="${esc(o.name)}" placeholder="p.sh. Kokëzim në të ftohtë"></div>
+    <div class="two"><div class="field"><label>Llogaritet</label><select name="charge">${Object.entries({ hour: 'Për orë (makinë / punë)', kg: 'Për kg të artikullit (veshje, trajtim)', per1000: 'Për 1.000 njësi (paketim, kontroll)' }).map(([k, l]) => `<option value="${k}" ${o.charge === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>Tarifa (€)</label><input name="rate" type="number" step="any" min="0" required value="${o.rate ?? ''}"></div></div>
+    <div class="field"><label>Shënim</label><input name="note" value="${esc(o.note)}" placeholder="p.sh. makina NH-2, përfshin amortizimin"></div>
+    ${id ? `<div class="field row"><input type="checkbox" id="oact" ${o.active ? 'checked' : ''}><label for="oact">Aktiv</label></div>` : ''}
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj</button></div></form>`,
+    async (v, f) => {
+      await api(id ? '/costing/operations/' + id : '/costing/operations', { method: id ? 'PUT' : 'POST', body: { ...v, active: id ? $('#oact', f).checked : true } });
+      toast('Operacioni u ruajt');
+    });
+}
+
 const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
   'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
   purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups, counting: viewCounting, 'an-customers': viewAnCustomers,
-  settings: viewSettings, audit: viewAudit };
+  settings: viewSettings, audit: viewAudit, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

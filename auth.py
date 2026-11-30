@@ -4,6 +4,7 @@ Roles
     admin   - everything, including products, locations, imports and users
     staff   - view everything, book stock movements (receive / issue / transfer / stocktake)
               and receive goods against purchase orders
+    engineer - view everything; propose engineering norms (standard cost) and selling prices for an admin to approve
     viewer  - read-only
 
 Every /api route except /api/login requires a signed-in user. The username of the
@@ -30,12 +31,13 @@ from flask import g, jsonify, request, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
-ROLES = ("admin", "staff", "viewer")
+ROLES = ("admin", "staff", "engineer", "viewer")
 MIN_PASSWORD, MAX_PASSWORD = 8, 128
 MAX_FAILS, LOCK_SECONDS = 5, 300
 SESSION_DAYS = 7
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
 STAFF_RECEIVE_RE = re.compile(r"^/api/purchase-orders/\d+/receive$")  # staff book goods in against an order
+ENGINEER_POST = ("/api/costing/preview", "/api/costing/norms", "/api/costing/prices")  # engineers propose, admins approve
 ON_RAILWAY = any(k.startswith("RAILWAY_") for k in os.environ)
 
 _fails = {}  # (ip, username) -> [failed count, locked until]
@@ -61,6 +63,8 @@ def allowed(role, method, path):
         return False
     if method in ("GET", "HEAD"):
         return True
+    if role == "engineer":
+        return method == "POST" and path in ENGINEER_POST
     return role == "staff" and method == "POST" and (path in ("/api/movements", "/api/lots/files") or bool(STAFF_RECEIVE_RE.match(path)))
 
 

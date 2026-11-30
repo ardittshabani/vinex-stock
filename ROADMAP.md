@@ -16,12 +16,15 @@ Built one at a time. Each item lands on the Insights page unless noted.
   - Warehouse activity: weekday x hour heatmap, lines per day, by person, by location
   - Stocktake accuracy: every count recorded (also matching ones), accuracy %, value lost and found by location, person and product
 
+- [x] **Purchase orders and suppliers**: orders from the reorder advice, receiving against the order, on-order quantities in the advice, real supplier lead time
+- [x] **Daily backups** and no double bookings from phones
+
 ## Next
 - [ ] **Seasonal forecast**: add yearly seasonality (Holt-Winters) once there are two years of history
 - [ ] **Weekly report for management**: Monday summary of what to order, what ran low, unusual movements and stock value
 - [ ] **Heat number traceability**: from a lot, back to the wire-rod heat number and forward to every delivery from the same heat
 - [ ] **Products used together**: which items are issued on the same reference (bolt + nut + washer kits)
-- [ ] **Supplier lead-time learning**: record order dates and learn each supplier's real lead time and its variation
+- [ ] **Supplier lead-time learning, step 2**: use each supplier's real lead time (now shown on the Suppliers page) in the reorder advice per product
 
 ## Later (needs more data or other systems)
 - [ ] Production link: book finished goods from machine data (MQTT / InfluxDB), planned vs actual output

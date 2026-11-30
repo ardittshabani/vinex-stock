@@ -164,6 +164,14 @@
   .pill::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; }
   .pill.ok { background:var(--ok-bg); color:var(--ok); } .pill.low { background:var(--low-bg); color:var(--low); }
   .pill.out { background:var(--out-bg); color:var(--out); } .pill.off { background:var(--line-2); color:var(--muted); }
+  .pill.info { background:#e4e8f2; color:var(--accent); }
+  dialog.wide { width:820px; }
+  .polines { width:100%; border-collapse:collapse; margin-bottom:8px; }
+  .polines th { text-align:left; font-size:10.5px; color:var(--muted); font-weight:500; padding:0 6px 4px 0; }
+  .polines td { padding:0 6px 6px 0; vertical-align:top; } .polines td:last-child { padding-right:0; width:28px; }
+  .polines input { width:100%; min-width:0; } .polines .q { width:110px; } .polines .c { width:100px; }
+  .polines .sub { font-size:10px; color:var(--muted); margin-top:2px; }
+  .late { color:var(--out); font-weight:500; }
   .tag { display:inline-block; padding:0 6px; border-radius:3px; background:var(--line-2); color:var(--muted); font-size:10px; font-weight:500; }
   .gauge { position:relative; height:7px; border-radius:2px; background:var(--line-2); min-width:100px; }
   .gauge > span { position:absolute; left:0; top:0; bottom:0; border-radius:2px; background:var(--accent); }
@@ -258,6 +266,8 @@
     dialog { width:100vw; max-width:100vw; margin:auto 0 0 0; border-radius:10px 10px 0 0; max-height:92vh; }
     dialog h2 { border-radius:10px 10px 0 0; }
     .two { grid-template-columns:1fr; }
+    .polines thead { display:none; } .polines tr { display:grid; grid-template-columns:1fr 1fr 28px; gap:6px; margin-bottom:10px; }
+    .polines td { padding:0; } .polines td:first-child { grid-column:1 / -1; } .polines .q, .polines .c { width:auto; }
     th, td { border-right:0; }
     table.cards thead { display:none; }
     table.cards, table.cards tbody { display:block; }
@@ -362,6 +372,9 @@ const ICONS = {
   cart: '<path d="M3 4h2l2.4 11h11l2-8H6.2"/><circle cx="9" cy="20" r="1.3"/><circle cx="17" cy="20" r="1.3"/>',
   coins: '<ellipse cx="9" cy="7" rx="6" ry="2.6"/><path d="M3 7v5c0 1.4 2.7 2.6 6 2.6s6-1.2 6-2.6V7M9 17.2c0 1.4 2.7 2.6 6 2.6s6-1.2 6-2.6v-5c0-1.4-2.7-2.6-6-2.6"/>',
   pulse: '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+  truck: '<path d="M2.5 6h11v10h-11zM13.5 9.5h4l3 3.5V16h-7"/><circle cx="6.5" cy="17.5" r="1.7"/><circle cx="17" cy="17.5" r="1.7"/>',
+  doc: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
+  disk: '<ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/>',
   clip: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 11l2 2 4-4M9 17h6"/>',
 };
 const icon = (n, cls = 'i') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
@@ -369,17 +382,25 @@ const CREDIT = 'Zhvilluar nga Ardit Shabani';
 const BRAND = `<img class="mark" src="/static/icons/icon-192.png?v=4" alt="" width="26" height="26"><span>Vinex Stock<small>Vinex Fasteners</small></span>`;
 
 async function api(path, opts = {}) {
-  const res = await fetch('/api' + path, {
-    method: opts.method || 'GET',
-    headers: { 'Content-Type': 'application/json' },
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch('/api' + path, {
+      method: opts.method || 'GET',
+      headers: { 'Content-Type': 'application/json' },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch {
+    throw new Error('Nuk ka lidhje me serverin. Kontrolloni rrjetin dhe provoni përsëri' + (opts.body?.client_id ? ' - nuk do të regjistrohet dy herë.' : '.'));
+  }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== '/login') showLogin();
   if (!res.ok) { const err = new Error(data.error || res.statusText); err.data = data; throw err; }
   if (opts.method && opts.method !== 'GET') state.dirty = true;
   return data;
 }
+/* one id per form: the server books a save once, even after a double tap or a retry on a weak connection.
+   crypto.randomUUID needs https, so plain http on the factory network falls back to getRandomValues */
+const newId = () => crypto.randomUUID?.() || [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
 document.addEventListener('click', e => {
   $$('details.dd[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('.menu > *')) d.open = false; });
 });
@@ -394,7 +415,8 @@ const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','
               ['an-overview','Përmbledhja','insights','Analitika'],['an-product','Analiza e artikullit','trend','Analitika'],
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
               ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
-              ['users','Përdoruesit','users','Administrimi']];
+              ['purchases','Porositë e blerjes','doc','Blerjet'],['suppliers','Furnitorët','truck','Blerjet'],
+              ['users','Përdoruesit','users','Administrimi'],['backups','Kopjet rezervë','disk','Administrimi']];
 const tabInfo = k => TABS.find(t => t[0] === k);
 const PHONE_TABS = ['dashboard', 'stock', 'an-overview', 'movements'];
 const isAdmin = () => state.user?.role === 'admin';
@@ -433,7 +455,7 @@ function showLogin(msg) {
     } catch (ex) { err.textContent = ex.message; err.hidden = false; }
   };
 }
-const visibleTabs = () => TABS.filter(([k]) => k !== 'users' || isAdmin());
+const visibleTabs = () => TABS.filter(([k]) => !['users', 'backups'].includes(k) || isAdmin());
 function go(tab) { state.tab = tab; show(); window.scrollTo(0, 0); }
 function renderNav() {
   let grp = '';
@@ -531,9 +553,13 @@ function openDialog(html, onSubmit) {
   $('[data-cancel]', dlg)?.addEventListener('click', () => dlg.close());
   form.onsubmit = async e => {
     e.preventDefault();
+    if (form.dataset.busy) return;                // a second tap while saving does nothing
+    form.dataset.busy = '1';
+    const btns = $$('.actions button', form); btns.forEach(b => b.disabled = true);
     err.hidden = true;
-    try { await onSubmit(Object.fromEntries(new FormData(form).entries()), form); dlg.close(); await show(); }
-    catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    try { await onSubmit(Object.fromEntries(new FormData(form).entries()), form, e.submitter); dlg.close(); await show(); }
+    catch (ex) { err.textContent = ex.message; err.hidden = false; err.scrollIntoView({ block: 'nearest' }); }
+    finally { delete form.dataset.busy; btns.forEach(b => b.disabled = false); }
   };
   dlg.showModal();
   return { dlg, form };
@@ -602,7 +628,7 @@ function stockTable() {
     <td class="hm muted">${esc(s.category)}</td>
     <td class="c-gauge" style="width:18%">${gauge(s)}</td>
     <td class="num c-qty"><span class="qty">${fmt(s.total)}</span><span class="unit">${esc(UNIT(s.unit))}</span>${altLine(s.total, s)}
-      ${s.locations.length > 1 ? `<div class="sub">${s.locations.length} locations</div>` : s.locations.length ? `<div class="sub">${esc(s.locations[0].location)}</div>` : ''}</td>
+      ${s.locations.length > 1 ? `<div class="sub">${s.locations.length} lokacione</div>` : s.locations.length ? `<div class="sub">${esc(s.locations[0].location)}</div>` : ''}${s.on_order ? `<div class="sub">+${fmt(s.on_order)} në porosi</div>` : ''}</td>
     <td class="c-status">${statusPill(s.status)}</td>
     <td class="rowacts"><button class="link" onclick="lotsDialog(${s.id})">Detajet</button><button class="link" onclick="showHistory(${s.id})">Historiku</button><button class="link" onclick="openProduct(${s.id})">Analiza</button></td></tr>`).join('')}</tbody></table>
     <div class="gridfoot"><span>Shfaqen ${rows.length} nga ${state.stock.length} artikuj</span><span>Vlera në stok ${money(rows.reduce((t, s) => t + Math.max(s.total, 0) * (s.unit_cost || 0), 0))}</span></div>`;
@@ -663,6 +689,7 @@ function movementDialog(kind, presetPid) {
   const active = state.products.filter(p => p.active);
   const locOpts = (sel) => state.locations.filter(l => l.active).map(l => `<option value="${l.id}" ${l.id === sel ? 'selected' : ''}>${esc(l.name)}</option>`).join('');
   const preset = active.find(p => p.id === presetPid);
+  const cid = newId();
   const { form } = openDialog(`<form>
     <h2>${MOVE_TITLE[kind]}</h2>
     <div class="field"><label>Artikulli</label><div class="inputrow"><input name="product" list="plist" required autocomplete="off" placeholder="Shkruani shifrën ose emërtimin" value="${preset ? esc(productLabel(preset)) : ''}"><button type="button" class="btn" data-scan>${icon('scan')}Skano</button></div>
@@ -684,7 +711,7 @@ function movementDialog(kind, presetPid) {
   </form>`, async (v, f) => {
     const p = findProduct(v.product);
     if (!p) throw new Error('Zgjidhni një artikull nga lista');
-    const body = { kind, product_id: p.id, location_id: +v.location_id, lot: v.lot, reference: v.reference, note: v.note };
+    const body = { kind, product_id: p.id, location_id: +v.location_id, lot: v.lot, reference: v.reference, note: v.note, client_id: cid };
     if (kind === 'ADJUST') body.counted = v.counted; else body.qty = v.qty;
     if (kind === 'TRANSFER') body.to_location_id = +v.to_location_id;
     const r = await api('/movements', { method: 'POST', body });
@@ -752,11 +779,12 @@ async function viewInsights() {
       <div class="${s.anomalies ? 'warn' : ''}"><div class="v">${s.anomalies}</div><div class="l">Lëvizje të pazakonta</div></div>
     </div>
     <section class="panel" style="margin-bottom:16px"><div class="ph"><h2>Këshilla për riporositje</h2>
+      ${isAdmin() && d.items.some(i => i.order_qty) ? `<button class="link" id="mkpo">Krijo porosi blerjeje nga këshillat</button>` : ''}
       ${action.length ? `<div class="seg" role="group" aria-label="Shfaq"><button data-all="0" class="${!state.insAll ? 'on' : ''}">Kërkojnë veprim (${action.length})</button><button data-all="1" class="${state.insAll ? 'on' : ''}">Të gjithë artikujt</button></div>` : ''}</div>
       <div class="tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th>Këshilla</th><th class="num">Në stok</th><th class="num">Përdorim në ditë</th><th class="num">Mjafton për</th><th>30 ditët e fundit</th><th class="num">Riporosit te</th><th class="num">Porosit</th><th title="ABC: pjesa në vlerën e përdorimit. XYZ: sa e qëndrueshme është kërkesa.">Klasa</th></tr></thead><tbody>
       ${list.map(i => `<tr><td><div class="sku">${esc(i.sku)}</div><div class="sub">${esc(i.name)}</div></td>
         <td data-label="Këshilla"><span class="pill ${INS[i.status][0]}">${INS[i.status][1]}</span></td>
-        <td data-label="Në stok" class="num"><span class="qty">${fmt(i.on_hand)}</span><span class="unit">${esc(UNIT(i.unit))}</span></td>
+        <td data-label="Në stok" class="num"><span class="qty">${fmt(i.on_hand)}</span><span class="unit">${esc(UNIT(i.unit))}</span>${i.on_order ? `<div class="sub">+${fmt(i.on_order)} në porosi</div>` : ''}</td>
         <td data-label="Përdorim në ditë" class="num">${rate(i.avg_daily)}${i.trend_pct ? `<div class="sub" title="4 javët e fundit krahasuar me 4 javët paraprake">${i.trend_pct > 0 ? '▲' : '▼'} ${Math.abs(i.trend_pct)}%</div>` : ''}</td>
         <td data-label="Mjafton për" class="num">${days(i.cover_days)}${i.stockout_date ? `<div class="sub">until ${shortDate(i.stockout_date)}</div>` : ''}</td>
         <td data-label="30 ditët e fundit">${spark(i.spark)}</td>
@@ -782,11 +810,13 @@ async function viewInsights() {
       <li><b>Mjafton për</b> është stoku në dispozicion i pjesëtuar me përdorimin në ditë.</li>
       <li><b>Riporosit te</b> është përdorimi gjatë kohës së furnizimit (${d.params.lead_days} ditë), plus stoku i sigurisë që ${d.params.service_level}% e kohëve të furnizimit të kalojnë pa mbetur pa stok, bazuar në sa ndryshon përdorimi ditor.</li>
       <li><b>Porosit</b> e kthen stokun te pika e riporositjes plus ${d.params.order_cycle_days} ditë përdorim, e rrumbullakuar lart.</li>
+      <li><b>Në porosi</b>: sasitë që ende priten nga porositë e blerjes të dërguara llogariten si stok që po vjen, kështu që një artikull i porositur nuk kërkohet të porositet sërish.</li>
       <li><b>Klasa</b>: artikujt A përbëjnë 80% e parë të vlerës së përdorimit, B 15% e radhës, C pjesën tjetër. X do të thotë kërkesë javore e qëndrueshme, Y e ndryshueshme, Z e parregullt.</li>
       <li><b>Lënda e parë e nevojshme</b>: <i>nevojitet tani</i> është lënda për produktet e gatshme që këshilla thotë t'i prodhoni tani. <i>Nevojitet për 30 ditë</i> vjen nga parashikimi i produkteve të gatshme herë sasia për 1.000. Lënda shënohet për porosi kur stoku i saj nuk mbulon nevojën e tanishme plus përdorimin gjatë kohës së furnizimit.</li>
       <li><b>Me lëvizje të ngadaltë</b> do të thotë në stok, por pa dalje për ${d.params.slow_days} ditë. <b>Lëvizje të pazakonta</b> janë daljet shumë mbi madhësinë e zakonshme të atij artikulli dhe inventarizimet që hoqën 2% ose më shumë të stokut.</li>
     </ul></details>`;
   bindInsightsHead();
+  $('#mkpo')?.addEventListener('click', () => poFromAdvice().catch(e => toast(e.message)));
   $$('[data-mat]').forEach(b => b.onclick = () => materialDialog(d.materials.find(m => m.id === +b.dataset.mat)));
   $('[data-anom]')?.addEventListener('click', () => { state.anomAll = true; viewInsights(); });
   $$('[data-all]').forEach(b => b.onclick = () => { state.insAll = b.dataset.all === '1'; viewInsights(); });
@@ -1358,9 +1388,245 @@ async function viewAnStocktake() {
   $('[data-csv]').onclick = () => downloadCSV('stocktake-differences.csv', ['Data', 'Shifra', 'Emërtimi', 'Lokacioni', 'Loti', 'Sistemi', 'Numëruar', 'Diferenca', 'Vlera (EUR)', 'Nga'], d.differences.map(r => [r.date, r.sku, r.name, r.location, r.lot, r.system, r.counted, r.diff, r.value, r.operator]));
 }
 
+/* ---------- purchase orders ---------- */
+const PO_STATUS = { draft: ['off', 'Skicë'], ordered: ['info', 'Porositur'], partial: ['low', 'Pjesërisht pranuar'],
+                    received: ['ok', 'Pranuar'], closed: ['off', 'Mbyllur pa u plotësuar'], cancelled: ['off', 'Anuluar'] };
+const poPill = s => `<span class="pill ${PO_STATUS[s][0]}">${PO_STATUS[s][1]}</span>`;
+const dmy = s => s ? sqDate(s, 'dmy') : '—';
+state.poFilter = 'open';
+async function loadSuppliers() { state.suppliers = await api('/suppliers'); return state.suppliers; }
+async function viewPurchases() {
+  const [list] = await Promise.all([api('/purchase-orders' + (state.poFilter === 'open' ? '?status=open' : '')), loadSuppliers()]);
+  const open = list.filter(p => ['ordered', 'partial'].includes(p.status));
+  const late = open.filter(p => p.late).length;
+  $('#view').innerHTML = phead('Porositë e blerjes', 'Çfarë është porositur te furnitorët dhe çfarë ka ardhur', isAdmin() ? `
+      <button class="btn primary" onclick="poEditDialog()">${icon('plus')}Porosi e re</button>
+      <button class="btn" onclick="poFromAdvice()">${icon('cart')}Nga këshillat e riporositjes</button>` : '') + `
+    ${state.poFilter === 'open' ? `<div class="strip" style="--n:3">
+      <div><div class="v">${open.length}</div><div class="l">Porosi në pritje${list.length - open.length ? `, ${list.length - open.length} skica` : ''}</div></div>
+      <div class="${late ? 'bad' : ''}"><div class="v">${late}</div><div class="l">Me vonesë (data e pritur ka kaluar)</div></div>
+      <div><div class="v">${money(open.reduce((t, p) => t + (p.value || 0) * (1 - p.received_pct / 100), 0))}</div><div class="l">Vlera që pritet të vijë (sipas çmimeve në porosi)</div></div>
+    </div>` : ''}
+    <div class="filters"><div class="seg" role="group" aria-label="Shfaq"><button data-pf="open" class="${state.poFilter === 'open' ? 'on' : ''}">Të hapura</button><button data-pf="all" class="${state.poFilter === 'all' ? 'on' : ''}">Të gjitha</button></div></div>
+    <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Porosia</th><th>Furnitori</th><th>Statusi</th><th>Porositur më</th><th>Pritet më</th><th class="num">Pranuar</th><th class="num">Vlera</th></tr></thead><tbody>
+      ${list.map(p => `<tr class="click" data-po="${p.id}"><td><span class="sku">${esc(p.number)}</span><div class="sub">${p.lines} ${p.lines === 1 ? 'artikull' : 'artikuj'}</div></td>
+        <td data-label="Furnitori">${esc(p.supplier)}</td><td data-label="Statusi">${poPill(p.status)}</td>
+        <td data-label="Porositur më" class="small">${dmy(p.order_date)}</td>
+        <td data-label="Pritet më" class="small ${p.late ? 'late' : ''}">${dmy(p.expected_date)}${p.late ? ' · vonë' : ''}</td>
+        <td data-label="Pranuar" class="num">${p.received_pct}%</td><td data-label="Vlera" class="num">${p.value ? money(p.value) : '—'}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>${state.poFilter === 'open' ? 'Asnjë porosi e hapur' : 'Ende pa porosi blerjeje'}</b>${isAdmin() ? 'Krijoni një porosi, ose ndërtojeni nga këshillat e riporositjes.' : 'Administratori krijon porositë; magazinieri pranon mallin kur arrin.'}</div>`}</section>
+    <p class="muted small">Malli pranohet te porosia (butoni Prano mallin), jo me Pranim të zakonshëm, që porosia të dijë çfarë ka ardhur. Këshillat e riporositjes llogarisin edhe sasitë që janë në porosi.</p>`;
+  $$('[data-pf]').forEach(b => b.onclick = () => { state.poFilter = b.dataset.pf; viewPurchases(); });
+  $$('[data-po]').forEach(tr => tr.onclick = () => poDialog(+tr.dataset.po));
+}
+async function poFromAdvice() {
+  const d = await api(`/insights?lead_days=${state.lead}&window=${state.window}`);
+  const want = new Map();
+  for (const i of [...d.items, ...d.materials]) if (i.order_qty) want.set(i.id, Math.max(want.get(i.id) || 0, i.order_qty));
+  if (!want.size) { toast('Këshillat nuk sugjerojnë asgjë për porositje tani'); return; }
+  poEditDialog(null, [...want].map(([product_id, qty]) => ({ product_id, qty, unit_cost: state.products.find(p => p.id === product_id)?.unit_cost })));
+}
+function wideDialog() { const dlg = $('#dlg'); dlg.classList.add('wide'); dlg.addEventListener('close', () => dlg.classList.remove('wide'), { once: true }); }
+async function poEditDialog(po, preset) {
+  const sups = (await loadSuppliers()).filter(s => s.active || s.id === po?.supplier_id);
+  if (!sups.length) {
+    if (confirm('Ende nuk ka furnitorë. Të shtohet një tani?')) supplierDialog();
+    return;
+  }
+  const lines = po ? po.lines : preset || [{}];
+  const cid = newId();
+  const active = state.products.filter(p => p.active);
+  const row = l => { const p = state.products.find(x => x.id === l.product_id); return `<tr>
+    <td><input name="lp" list="poplist" required autocomplete="off" placeholder="Shifra ose emërtimi" value="${p ? esc(productLabel(p)) : ''}"><div class="sub" data-info></div></td>
+    <td class="q"><input name="lq" type="number" step="any" min="0" inputmode="decimal" required placeholder="Sasia" value="${l.qty ?? ''}"></td>
+    <td class="c"><input name="lc" type="number" step="any" min="0" inputmode="decimal" placeholder="€ / njësi" value="${l.unit_cost ?? ''}"></td>
+    <td><button type="button" class="btn" data-rm title="Hiq rreshtin" aria-label="Hiq rreshtin">&times;</button></td></tr>`; };
+  const { form } = openDialog(`<form><h2>${po ? 'Ndrysho ' + esc(po.number) : 'Porosi e re blerjeje'}</h2>
+    <div class="two"><div class="field"><label>Furnitori</label><select name="supplier_id" required>${sups.map(s => `<option value="${s.id}" ${s.id === po?.supplier_id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>Pritet të arrijë më (opsionale)</label><input name="expected_date" type="date" value="${esc(po?.expected_date || '')}"></div></div>
+    <table class="polines"><thead><tr><th>Artikulli</th><th>Sasia</th><th>Çmimi për njësi</th><th></th></tr></thead><tbody id="polbody">${lines.map(row).join('')}</tbody></table>
+    <datalist id="poplist">${active.map(p => `<option value="${esc(productLabel(p))}">`).join('')}</datalist>
+    <button type="button" class="btn" id="poadd">${icon('plus')}Shto artikull</button>
+    <div class="field" style="margin-top:12px"><label>Shënim për furnitorin (opsional)</label><input name="note" value="${esc(po?.note || '')}"></div>
+    <div class="hint" id="pototal"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button>${po ? '<button class="btn primary">Ruaj porosinë</button>'
+      : '<button class="btn" value="draft">Ruaj si skicë</button><button class="btn primary" value="send">Ruaj dhe shëno si të dërguar</button>'}</div></form>`,
+    async (v, f, btn) => {
+      const out = $$('#polbody tr', f).map((tr, i) => {
+        const p = findProduct($('[name=lp]', tr).value);
+        if (!p) throw new Error(`Rreshti ${i + 1}: zgjidhni një artikull nga lista`);
+        return { product_id: p.id, qty: $('[name=lq]', tr).value, unit_cost: $('[name=lc]', tr).value };
+      });
+      const body = { supplier_id: +v.supplier_id, expected_date: v.expected_date, note: v.note, lines: out };
+      if (po) { await api('/purchase-orders/' + po.id, { method: 'PUT', body }); toast('Porosia u ruajt'); return; }
+      const r = await api('/purchase-orders', { method: 'POST', body: { ...body, send: btn?.value === 'send', client_id: cid } });
+      toast(`${r.number} u krijua`);
+      state.tab = 'purchases'; state.poFilter = 'open';
+    });
+  wideDialog();
+  const body = $('#polbody', form);
+  const refresh = () => {
+    let total = 0;
+    $$('tr', body).forEach(tr => {
+      const p = findProduct($('[name=lp]', tr).value), q = +$('[name=lq]', tr).value || 0, c = +$('[name=lc]', tr).value || 0;
+      const s = p && state.stock.find(x => x.id === p.id);
+      $('[data-info]', tr).textContent = p ? `${UNIT(p.unit)} · në stok ${fmt(s?.total ?? 0)}${s?.on_order ? `, ${fmt(s.on_order)} në porosi` : ''}` : '';
+      $('[name=lq]', tr).step = p?.unit === 'pcs' ? '1' : 'any';
+      total += q * c;
+    });
+    $('#pototal').textContent = total ? `Vlera e porosisë: ${money(total)}` : '';
+  };
+  body.addEventListener('input', e => {
+    if (e.target.name === 'lp') { const p = findProduct(e.target.value), c = e.target.closest('tr').querySelector('[name=lc]'); if (p && !c.value && p.unit_cost != null) c.value = p.unit_cost; }
+    refresh();
+  });
+  body.addEventListener('click', e => { if (e.target.closest('[data-rm]') && $$('tr', body).length > 1) { e.target.closest('tr').remove(); refresh(); } });
+  $('#poadd', form).onclick = () => { body.insertAdjacentHTML('beforeend', row({})); $('tr:last-child [name=lp]', body).focus(); };
+  refresh();
+}
+async function poDialog(id) {
+  const po = await api('/purchase-orders/' + id);
+  const open = ['ordered', 'partial'].includes(po.status), untouched = !po.receipts.length;
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<form method="dialog"><h2>${esc(po.number)} · ${esc(po.supplier)}</h2>
+    <p style="margin:-6px 0 12px">${poPill(po.status)} <span class="muted small">Krijuar nga ${esc(po.created_by)} · porositur ${dmy(po.order_date)} · pritet ${dmy(po.expected_date)}</span></p>
+    ${po.note ? `<div class="note">${esc(po.note)}</div>` : ''}
+    <div class="panel tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th class="num">Porositur</th><th class="num">Pranuar</th><th class="num">Mbetet</th><th class="num">Çmimi</th></tr></thead><tbody>
+      ${po.lines.map(l => `<tr><td><div class="sku">${esc(l.sku)}</div><div class="sub">${esc(l.name)}</div></td>
+        <td data-label="Porositur" class="num">${fmt(l.qty)}<span class="unit">${esc(UNIT(l.unit))}</span>${altLine(l.qty, l)}</td>
+        <td data-label="Pranuar" class="num ${l.received > l.qty ? 'late' : ''}">${fmt(l.received)}${l.received > l.qty ? ' (më shumë)' : ''}</td>
+        <td data-label="Mbetet" class="num strong">${l.remaining ? fmt(l.remaining) : '—'}</td>
+        <td data-label="Çmimi" class="num">${l.unit_cost != null ? money(l.unit_cost) : '—'}</td></tr>`).join('')}</tbody></table>
+      <div class="gridfoot"><span>${po.lines.length} artikuj</span><span>${po.value ? 'Vlera ' + money(po.value) : ''}</span></div></div>
+    ${po.receipts.length ? `<h3 class="small" style="margin:14px 0 6px">Pranimet</h3><div class="panel tablewrap"><table class="cards"><tbody>${po.receipts.map(r => `<tr class="${r.reversed || r.reversal_of ? 'dim' : ''}">
+      <td data-label="Kur" class="small muted">${esc(when(r.created_at))}</td><td data-label="Artikulli"><span class="sku">${esc(r.sku)}</span></td>
+      <td data-label="Sasia" class="num"><span class="qty ${kindClass(r)}">${signed(r.qty)}</span><span class="unit">${esc(UNIT(r.unit))}</span></td>
+      <td data-label="Loti">${esc(r.lot)}</td><td data-label="Lokacioni">${esc(r.location)}</td><td data-label="Referenca" class="small">${esc(r.reference)}</td><td data-label="Nga" class="small">${esc(r.operator)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    <div class="actions" style="flex-wrap:wrap">
+      ${isAdmin() && po.status === 'draft' ? '<button type="button" class="btn" data-act="cancelled" style="margin-right:auto">Anulo porosinë</button>' : ''}
+      ${isAdmin() && po.status === 'ordered' && untouched ? '<button type="button" class="btn" data-act="cancelled" style="margin-right:auto">Anulo porosinë</button>' : ''}
+      ${isAdmin() && po.status === 'partial' ? '<button type="button" class="btn" data-act="closed" style="margin-right:auto" title="Mos prit më pjesën që mungon">Mbyll pa u plotësuar</button>' : ''}
+      <button type="button" class="btn" data-print>Printo</button>
+      ${isAdmin() && ['draft', 'ordered'].includes(po.status) && untouched ? '<button type="button" class="btn" data-edit>Ndrysho</button>' : ''}
+      ${isAdmin() && po.status === 'draft' ? '<button type="button" class="btn primary" data-act="ordered">Shëno si të dërguar</button>' : ''}
+      <button class="btn">Mbyll</button>
+      ${canMove() && open ? '<button type="button" class="btn primary" data-recv>Prano mallin</button>' : ''}</div></form>`;
+  wideDialog();
+  $('[data-print]', dlg).onclick = () => printPO(po);
+  $('[data-edit]', dlg)?.addEventListener('click', () => { dlg.close(); poEditDialog(po); });
+  $('[data-recv]', dlg)?.addEventListener('click', () => { dlg.close(); receiveDialog(po); });
+  $$('[data-act]', dlg).forEach(b => b.onclick = async () => {
+    const msg = { cancelled: `Të anulohet ${po.number}?`, closed: `Të mbyllet ${po.number}? Pjesa që mungon nuk do të pritet më dhe nuk llogaritet më si "në porosi".`, ordered: '' }[b.dataset.act];
+    if (msg && !confirm(msg)) return;
+    try { await api(`/purchase-orders/${po.id}/status`, { method: 'POST', body: { status: b.dataset.act } }); dlg.close(); toast('Porosia u përditësua'); await show(); }
+    catch (e) { toast(e.message); }
+  });
+  if (!dlg.open) dlg.showModal();
+}
+function receiveDialog(po) {
+  const cid = newId();
+  const locs = state.locations.filter(l => l.active);
+  openDialog(`<form><h2>Prano mallin · ${esc(po.number)}</h2>
+    <p class="muted" style="margin:-6px 0 12px">${esc(po.supplier)} · Shkruani sasinë që erdhi realisht; lëreni 0 për artikujt që nuk erdhën. Pjesa tjetër mbetet e hapur.</p>
+    <div class="two"><div class="field"><label>Lokacioni</label><select name="location_id">${locs.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>Fletëdërgesa (opsionale)</label><input name="reference" placeholder="p.sh. FD-2291"></div></div>
+    <table class="polines"><thead><tr><th>Artikulli</th><th>Erdhi</th><th>Loti / nr. i shkrirjes</th><th></th></tr></thead><tbody>
+      ${po.lines.map(l => `<tr><td><div class="sku">${esc(l.sku)}</div><div class="sub">${esc(l.name)} · mbetet ${fmt(l.remaining)} ${esc(UNIT(l.unit))}</div></td>
+        <td class="q"><input name="q_${l.id}" type="number" step="${l.unit === 'pcs' ? '1' : 'any'}" min="0" inputmode="decimal" value="${l.remaining || 0}" aria-label="Sasia që erdhi"></td>
+        <td class="c" style="width:150px"><input name="lot_${l.id}" autocomplete="off" placeholder="Loti / shkrirja" aria-label="Loti"></td><td></td></tr>`).join('')}</tbody></table>
+    <div class="field"><label>Shënimi (opsional)</label><input name="note"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Regjistro pranimin</button></div></form>`,
+    async v => {
+      const lines = po.lines.map(l => ({ line_id: l.id, qty: v['q_' + l.id], lot: v['lot_' + l.id] })).filter(l => +l.qty > 0);
+      if (!lines.length) throw new Error('Shkruani sasinë e pranuar për së paku një artikull');
+      const r = await api(`/purchase-orders/${po.id}/receive`, { method: 'POST', body: { location_id: +v.location_id, reference: v.reference, note: v.note, lines, client_id: cid } });
+      toast(r.status === 'received' ? `${po.number} u pranua plotësisht` : `U pranuan ${r.lines} artikuj, porosia mbetet e hapur`);
+    });
+  wideDialog();
+}
+function printPO(po) {
+  const w = window.open('', '_blank');
+  if (!w) { toast('Lejoni dritaret e reja (pop-up) për të printuar'); return; }
+  const sup = (state.suppliers || []).find(s => s.id === po.supplier_id) || {};
+  w.document.write(`<!doctype html><html lang="sq"><head><meta charset="utf-8"><title>${esc(po.number)}</title><style>
+    body{font:12px/1.45 system-ui,sans-serif;color:#111;margin:32px} h1{font-size:20px;margin:0 0 4px} table{width:100%;border-collapse:collapse;margin-top:18px}
+    th,td{border-bottom:1px solid #ccc;padding:6px 4px;text-align:left} th.n,td.n{text-align:right} .meta{display:flex;justify-content:space-between;gap:24px;margin-top:16px} .muted{color:#666}
+    @media print{body{margin:12mm}}</style></head><body>
+    <h1>Porosi blerjeje ${esc(po.number)}</h1><div class="muted">Vinex Fasteners</div>
+    <div class="meta"><div><b>Furnitori</b><br>${esc(po.supplier)}${sup.contact ? '<br>' + esc(sup.contact) : ''}${sup.phone ? '<br>' + esc(sup.phone) : ''}${sup.email ? '<br>' + esc(sup.email) : ''}</div>
+      <div><b>Data e porosisë</b><br>${dmy(po.order_date || po.created_at)}<br><b>Pritet më</b><br>${dmy(po.expected_date)}</div></div>
+    <table><thead><tr><th>Shifra</th><th>Artikulli</th><th class="n">Sasia</th><th>Njësia</th><th class="n">Çmimi</th><th class="n">Vlera</th></tr></thead><tbody>
+    ${po.lines.map(l => `<tr><td>${esc(l.sku)}</td><td>${esc(l.name)}</td><td class="n">${fmt(l.qty)}</td><td>${esc(UNIT(l.unit))}</td><td class="n">${l.unit_cost != null ? money(l.unit_cost) : ''}</td><td class="n">${l.unit_cost != null ? money(l.qty * l.unit_cost) : ''}</td></tr>`).join('')}
+    </tbody></table>${po.value ? `<p style="text-align:right"><b>Gjithsej ${money(po.value)}</b></p>` : ''}${po.note ? `<p>${esc(po.note)}</p>` : ''}</body></html>`);
+  w.document.close(); w.focus(); w.print();
+}
+
+/* ---------- suppliers ---------- */
+async function viewSuppliers() {
+  const list = await loadSuppliers();
+  $('#view').innerHTML = phead('Furnitorët', 'Nga kush blini dhe sa shpejt dorëzojnë realisht', isAdmin() ? `<button class="btn primary" onclick="supplierDialog()">${icon('plus')}Furnitor i ri</button>` : '') + `
+    <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Furnitori</th><th>Kontakti</th><th class="num">Koha e planifikuar</th><th class="num">Koha reale</th><th class="num">Porosi të hapura</th><th></th></tr></thead><tbody>
+      ${list.map(s => `<tr class="${s.active ? '' : 'dim'}"><td><span class="strong">${esc(s.name)}</span>${s.active ? '' : ' <span class="pill off">Joaktiv</span>'}${s.note ? `<div class="sub">${esc(s.note)}</div>` : ''}</td>
+        <td data-label="Kontakti" class="small">${[s.contact, s.phone, s.email].filter(Boolean).map(esc).join(' · ') || '—'}</td>
+        <td data-label="Koha e planifikuar" class="num">${s.lead_days != null ? days(s.lead_days) : '—'}</td>
+        <td data-label="Koha reale" class="num" title="Nga data e porosisë deri te pranimi i plotë">${s.actual_lead_days != null ? `${days(Math.round(s.actual_lead_days))}<div class="sub">${s.deliveries} ${s.deliveries === 1 ? 'porosi' : 'porosi'}, më e gjata ${days(s.actual_lead_max)}</div>` : '—'}</td>
+        <td data-label="Porosi të hapura" class="num">${s.open_orders || '—'}</td>
+        <td class="rowacts">${isAdmin() ? `<button class="link" onclick="supplierDialog(${s.id})">Ndrysho</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>Ende pa furnitorë</b>${isAdmin() ? 'Shtoni furnitorët para se të krijoni porosi blerjeje.' : ''}</div>`}</section>
+    <p class="muted small">Koha reale llogaritet vetë nga porositë e pranuara plotësisht: nga data kur porosia u shënua si e dërguar deri te pranimi i fundit. Përdoreni për fushën "Koha e furnizimit" te këshillat e riporositjes.</p>`;
+}
+function supplierDialog(id) {
+  const s = (state.suppliers || []).find(x => x.id === id) || { active: 1 };
+  openDialog(`<form><h2>${id ? 'Ndrysho furnitorin' : 'Furnitor i ri'}</h2>
+    <div class="field"><label>Emri</label><input name="name" required value="${esc(s.name)}"></div>
+    <div class="two"><div class="field"><label>Personi i kontaktit</label><input name="contact" value="${esc(s.contact)}"></div>
+      <div class="field"><label>Telefoni</label><input name="phone" type="tel" value="${esc(s.phone)}"></div></div>
+    <div class="two"><div class="field"><label>Email</label><input name="email" type="email" value="${esc(s.email)}"></div>
+      <div class="field"><label>Koha e zakonshme e furnizimit (ditë)</label><input name="lead_days" type="number" min="0" step="1" value="${s.lead_days ?? ''}"></div></div>
+    <div class="field"><label>Shënim</label><input name="note" value="${esc(s.note)}"></div>
+    ${id ? `<div class="field row"><input type="checkbox" id="sact" ${s.active ? 'checked' : ''}><label for="sact">Aktiv</label></div>` : ''}
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj furnitorin</button></div></form>`,
+    async (v, f) => {
+      const body = { ...v }; if (id) body.active = $('#sact', f).checked;
+      await api(id ? '/suppliers/' + id : '/suppliers', { method: id ? 'PUT' : 'POST', body });
+      toast('Furnitori u ruajt');
+    });
+}
+
+/* ---------- backups (admin) ---------- */
+const kb = n => n >= 1048576 ? `${fmt(Math.round(n / 104857.6) / 10)} MB` : `${fmt(Math.max(1, Math.round(n / 1024)))} KB`;
+async function viewBackups() {
+  const d = await api('/admin/backups'), last = d.backups[0];
+  const ageH = last ? (Date.now() - new Date(last.created_at.replace(' ', 'T'))) / 3600000 : null;
+  const stale = !last || (d.every_hours > 0 && ageH > d.every_hours * 2);
+  $('#view').innerHTML = phead('Kopjet rezervë', 'Kopje e plotë e databazës: stoku, lëvizjet, artikujt, porositë dhe përdoruesit', `
+      <a class="btn" href="/api/admin/backup-now.db">${icon('download')}Shkarko databazën tani</a>
+      <button class="btn primary" id="bknow">${icon('disk')}Bëj kopje tani</button>`) + `
+    <div class="strip" style="--n:3">
+      <div class="${stale ? 'bad' : ''}"><div class="v">${last ? esc(when(last.created_at)) : 'Asnjëherë'}</div><div class="l">Kopja e fundit</div></div>
+      <div><div class="v">${d.every_hours > 0 ? (d.every_hours === 24 ? 'Çdo ditë' : `Çdo ${fmt(d.every_hours)} orë`) : 'Joaktive'}</div><div class="l">Kopje automatike, ruhen ${d.keep} të fundit</div></div>
+      <div><div class="v">${kb(d.db_size)}</div><div class="l">Madhësia e databazës</div></div>
+    </div>
+    <div class="note">Këto kopje ruhen në të njëjtin disk me databazën. Ato ndihmojnë pas një gabimi, por jo nëse humbet disku. <b>Shkarkoni një kopje çdo javë</b> dhe ruajeni diku tjetër (kompjuter, Google Drive, USB).</div>
+    <section class="panel tablewrap">${d.backups.length ? `<table class="cards"><thead><tr><th>Kopja</th><th>Krijuar</th><th class="num">Madhësia</th><th></th></tr></thead><tbody>
+      ${d.backups.map(b => `<tr><td class="small">${esc(b.name)}</td><td data-label="Krijuar">${esc(when(b.created_at))}</td><td data-label="Madhësia" class="num">${kb(b.size)}</td>
+        <td class="rowacts"><a class="link" href="/api/admin/backups/${encodeURIComponent(b.name)}">Shkarko</a></td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty"><b>Ende pa kopje</b>Kopja e parë automatike bëhet brenda disa minutave pas nisjes; ose shtypni "Bëj kopje tani".</div>'}</section>
+    <details class="how"><summary>Si rikthehet një kopje</summary><ul>
+      <li>Kopjet e ruajtura janë të ngjeshura (<code>.db.gz</code>): hapini me 7-Zip ose <code>gunzip</code>. "Shkarko databazën tani" jep skedarin <code>.db</code> direkt.</li>
+      <li>Ndalni aplikacionin, zëvendësoni <code>stock.db</code> me skedarin e kopjes, fshini <code>stock.db-wal</code> dhe <code>stock.db-shm</code> nëse ekzistojnë, pastaj nisni aplikacionin.</li>
+      <li>Në Railway skedari është te volumi (<code>/data/stock.db</code>). Dosja e kopjeve: <code>${esc(d.folder)}</code>.</li></ul></details>`;
+  $('#bknow').onclick = async e => {
+    e.target.disabled = true;
+    try { const b = await api('/admin/backups', { method: 'POST', body: {} }); toast(`Kopja u bë (${kb(b.size)})`); await viewBackups(); }
+    catch (ex) { toast(ex.message); e.target.disabled = false; }
+  };
+}
+
 const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
-  'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers };
+  'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
+  purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

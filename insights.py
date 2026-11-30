@@ -79,19 +79,21 @@ def compute(db, stock, lead_days=14, window=90, today=None):
         mean = total / n if n else 0
         sd = statistics.pstdev(daily) if n > 1 else 0
         on_hand = s["total"]
+        on_order = s.get("on_order") or 0          # still to arrive on sent purchase orders
+        position = on_hand + on_order              # what reorder decisions look at, so an order is not placed twice
         cost = s["unit_cost"]
 
         safety = Z_95 * sd * math.sqrt(lead_days)
         rop = mean * lead_days + safety
         cover = max(on_hand, 0) / mean if mean > 0 else None
         order_up_to = rop + mean * ORDER_CYCLE_DAYS
-        order_qty = round_up(order_up_to - on_hand) if mean > 0 and on_hand <= rop else 0
+        order_qty = round_up(order_up_to - position) if mean > 0 and position <= rop else 0
 
         if mean == 0:
             status = "no_demand"
-        elif on_hand <= rop:
+        elif position <= rop:
             status = "order_now"
-        elif on_hand <= rop * 1.5:
+        elif position <= rop * 1.5:
             status = "watch"
         else:
             status = "ok"
@@ -111,7 +113,7 @@ def compute(db, stock, lead_days=14, window=90, today=None):
         spark = ([0] * max(0, 30 - n) + daily)[-30:]
         items.append({
             "id": s["id"], "sku": s["sku"], "name": s["name"], "category": s["category"], "unit": s["unit"],
-            "on_hand": on_hand, "min_stock": s["min_stock"], "unit_cost": cost,
+            "on_hand": on_hand, "on_order": on_order, "min_stock": s["min_stock"], "unit_cost": cost,
             "avg_daily": round(mean, 2), "cover_days": None if cover is None else round(cover),
             "stockout_date": None if cover is None or cover > 730 else (today + timedelta(days=int(cover))).isoformat(),
             "safety_stock": round(safety), "reorder_point": round(rop), "order_qty": order_qty,
@@ -211,7 +213,7 @@ def material_requirements(items, lead_days):
                           "per_1000": p["material_per_1000"], "make_now": p["order_qty"],
                           "need_now": round(p["order_qty"] * f, 1), "forecast_30d": round(daily * 30),
                           "need_30d": round(daily * 30 * f, 1)})
-        on_hand = max(m["on_hand"], 0)
+        on_hand = max(m["on_hand"], 0) + (m.get("on_order") or 0)   # material already ordered counts too
         needed_by_arrival = now + per_day * lead_days
         if per_day == 0 and now == 0:
             status, order = "no_demand", 0
@@ -224,7 +226,7 @@ def material_requirements(items, lead_days):
         left_after_now = on_hand - now
         cover = None if per_day == 0 else max(left_after_now, 0) / per_day
         parts.sort(key=lambda r: -(r["need_now"] + r["need_30d"]))
-        out.append({"id": mid, "sku": m["sku"], "name": m["name"], "unit": m["unit"], "on_hand": m["on_hand"],
+        out.append({"id": mid, "sku": m["sku"], "name": m["name"], "unit": m["unit"], "on_hand": m["on_hand"], "on_order": m.get("on_order") or 0,
                     "need_now": round(now, 1), "need_per_day": round(per_day, 2), "need_30d": round(per_day * 30, 1),
                     "need_lead_time": round(needed_by_arrival, 1), "cover_days": None if cover is None else round(cover),
                     "status": status, "order_qty": order, "products": parts})

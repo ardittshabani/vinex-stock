@@ -1105,6 +1105,11 @@ class EnhancementTests(unittest.TestCase):
         r = self.c.get("/api/lookup?code=" + "VX1|P|Rack B").get_json()
         self.assertEqual(r["location_id"], self.rack)
         self.assertEqual(self.c.get("/api/lookup?code=VX1|P|Nowhere").status_code, 404)
+        # short codes used on 1D barcode labels
+        r = self.c.get(f"/api/lookup?code=VXL{self.pid}-H-9/2").get_json()
+        self.assertEqual((r["id"], r["lot"]), (self.pid, "H-9/2"))
+        self.assertEqual(self.c.get(f"/api/lookup?code=vxp{self.rack}").get_json()["location_id"], self.rack)
+        self.assertEqual(self.c.get("/api/lookup?code=VXP99999").status_code, 404)
 
     def test_oldest_lot_information(self):
         db = stock.connect()

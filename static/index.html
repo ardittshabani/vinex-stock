@@ -20,7 +20,7 @@
 
   :root {
     /* neutrals: cool graphite, matching the navy-black of the Vinex mark */
-    --paper:#eceef2; --surface:#fff; --ink:#151922; --muted:#5a6172; --faint:#8b91a0; --line:#d2d6de; --line-2:#e6e8ed; --zebra:#f7f8fa; --hover:#eef1f7;
+    --paper:#eceef2; --surface:#fff; --ink:#151922; --muted:#545b6b; --faint:#6b7282; --line:#d2d6de; --line-2:#e6e8ed; --zebra:#f7f8fa; --hover:#eef1f7;
     /* frame */
     --chrome:#11131a; --chrome-2:#191c26; --chrome-3:#242936; --chrome-ink:#c8ccd6; --chrome-muted:#8a90a0;
     /* data and links: deep navy; actions: solid green */
@@ -76,7 +76,7 @@
   .acts { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
   .statusbar { position:fixed; left:216px; right:0; bottom:0; height:26px; display:flex; align-items:center; gap:18px; padding:0 14px; background:#f4f5f8; border-top:1px solid var(--line); color:var(--muted); font-size:10.5px; z-index:15; }
   .statusbar .sp { flex:1; }
-  .credit { font-size:10px; color:var(--faint); }
+  .credit { font-size:10px; color:var(--faint); } .statusbar .credit { color:#5d6474; }
   .statusbar .credit { padding-left:14px; border-left:1px solid var(--line); }
   #login { flex-direction:column; } .login-credit { color:var(--chrome-muted); margin:14px 0 0; }
   .statusbar .ok::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--ok); margin-right:6px; }
@@ -123,7 +123,7 @@
   .btn:hover { background:#f2f4f8; border-color:#a9b0be; }
   .btn.primary, .btn.dark { background:var(--brand); border-color:var(--brand-hover); color:#fff; }
   .btn.primary:hover, .btn.dark:hover { background:var(--brand-hover); }
-  .btn .k { font-size:10px; opacity:.7; font-weight:400; }
+  .btn .k { font-size:10px; font-weight:400; } .btn.primary .k { color:#e8f3ec; }
   .btn svg.i { width:15px; height:15px; }
   .sep { width:1px; height:20px; background:var(--line); margin:0 4px; }
   button.link { background:none; border:0; color:var(--accent); cursor:pointer; padding:0; font:inherit; font-weight:500; }
@@ -156,7 +156,8 @@
   .ttools .menu label { padding:5px 8px; } .ttools .menu label:hover { background:var(--hover); }
   tbody tr[data-open] { cursor:pointer; } tbody tr[data-open]:focus { outline:2px solid var(--accent); outline-offset:-2px; }
   body.compact #view td { padding-top:3px; padding-bottom:3px; } body.compact #view td .sku { display:inline; } body.compact #view td .sub { display:inline; margin-left:6px; } body.compact #view td .sub + .sub { margin-left:6px; }
-  @media (hover:hover) and (min-width:761px) { #view tbody tr .rowacts > .link { opacity:.45; } #view tbody tr:hover .rowacts > .link, #view tbody tr:focus-within .rowacts > .link { opacity:1; } }
+  /* row links are quiet (muted, still 4.5:1) until the row is hovered or focused: no fading below readable contrast */
+  @media (hover:hover) and (min-width:761px) { #view tbody tr .rowacts > .link { color:var(--muted); } #view tbody tr:hover .rowacts > .link, #view tbody tr:focus-within .rowacts > .link { color:var(--accent); } }
   details.rowmenu > summary { padding:0 8px; font-size:15px; line-height:1; color:var(--muted); border-radius:3px; } details.rowmenu > summary:hover { background:var(--line-2); color:var(--ink); }
   details.rowmenu .menu { min-width:180px; }
   .tfoot-sum { font-weight:500; color:var(--ink); }
@@ -172,7 +173,7 @@
   td .sku { font-weight:600; white-space:nowrap; } td .sub { color:var(--muted); font-size:10.5px; }
   .sortable { cursor:pointer; user-select:none; } .sortable:hover { color:var(--ink); background:#e3e7ee; } .arr { font-size:9px; margin-left:4px; }
   .rowacts { white-space:nowrap; text-align:right; } .rowacts .link + .link { margin-left:12px; }
-  tr.dim td { opacity:.55; }
+  tr.dim td { color:var(--muted); background-image:linear-gradient(transparent 49%, var(--line) 49%, var(--line) 51%, transparent 51%); background-size:100% 100%; } tr.dim td .qty { text-decoration:line-through; }
   .empty { padding:28px 16px; text-align:center; color:var(--muted); }
   .empty b { display:block; color:var(--ink); font-weight:500; margin-bottom:4px; }
   .gridfoot { display:flex; gap:16px; padding:6px 10px; border-top:1px solid var(--line); background:#f4f5f8; color:var(--muted); font-size:10.5px; border-radius:0 0 var(--r-panel) var(--r-panel); }
@@ -189,7 +190,35 @@
   .polines input, .polines select { width:100%; min-width:0; } .polines .q { width:110px; } .polines .c { width:100px; }
   .polines .sub { font-size:10px; color:var(--muted); margin-top:2px; }
   .late { color:var(--out); font-weight:500; }
-  .phone-only, td.phone-cell { display:none; } @media (max-width:760px) { .phone-only { display:inline; } }
+  .num, .qty, .strip .v { font-variant-numeric:tabular-nums; }
+  .phone-only, td.phone-cell { display:none; }
+  /* traceability chain: heats -> order -> finished lot */
+  .chain { display:flex; align-items:stretch; gap:0; overflow-x:auto; padding:2px 0; }
+  .chain .node { flex:1 1 0; min-width:150px; border:1px solid var(--line); border-radius:4px; padding:10px 12px; display:flex; flex-direction:column; gap:3px; background:var(--surface); }
+  .chain .node span { color:var(--muted); font-size:10.5px; font-variant-numeric:tabular-nums; }
+  .chain .heats { gap:6px; background:#eef1f5; }
+  .chain .heat { all:unset; cursor:pointer; display:flex; justify-content:space-between; gap:10px; align-items:baseline; padding:5px 8px; background:#fff; border:1px solid #c9d0db; border-left:4px solid #5b6b85; border-radius:3px; }
+  .chain .heat:hover, .chain .heat:focus-visible { border-color:var(--accent); outline:none; }
+  .chain .order { background:var(--chrome-3); border-color:var(--chrome-3); color:#fff; justify-content:center; } .chain .order span { color:#c9cfdb; }
+  .chain .lot { border:1px solid var(--ok); background:var(--ok-bg); justify-content:center; } .chain .lot.pending { border-style:dashed; border-color:var(--line); background:var(--surface); }
+  .chain .arrow { align-self:center; padding:0 6px; color:var(--faint); flex:none; }
+  .today { background:var(--surface); border:1px solid var(--line); border-radius:var(--r-panel); margin-bottom:14px; }
+  .today h2 { font-size:11.5px; font-weight:600; margin:0; padding:9px 14px; border-bottom:1px solid var(--line-2); }
+  .today ul { list-style:none; margin:0; padding:0; }
+  .today li + li { border-top:1px solid var(--line-2); }
+  .today li button { all:unset; box-sizing:border-box; cursor:pointer; display:grid; grid-template-columns:64px 1fr 16px; align-items:center; gap:10px; width:100%; padding:9px 14px; border-left:4px solid var(--accent); }
+  .today li.sev-urgent button { border-left-color:var(--out); } .today li.sev-info button { border-left-color:var(--line); }
+  .today li button:hover, .today li button:focus-visible { background:var(--hover); outline:none; }
+  .today .cnt { font-size:17px; font-weight:600; text-align:right; font-variant-numeric:tabular-nums; } .today li.sev-urgent .cnt { color:var(--out); }
+  .today .lbl small { display:block; color:var(--muted); font-size:10.5px; }
+  .today .today-empty { margin:0; padding:12px 14px; color:var(--muted); }
+  @media (max-width:760px) { .today li button { min-height:52px; grid-template-columns:52px 1fr 16px; } .chain { flex-direction:column; } .chain .arrow { transform:rotate(90deg); align-self:center; } }
+  details.morefields { margin:-2px 0 10px; } details.morefields > summary { cursor:pointer; color:var(--accent); font-weight:500; padding:4px 0; }
+  #toast .toast-act { margin-left:10px; background:none; border:1px solid rgba(255,255,255,.5); color:#fff; border-radius:3px; padding:3px 10px; font:inherit; font-weight:600; cursor:pointer; }
+  body.flash-ok::after, body.flash-bad::after { content:""; position:fixed; inset:0; pointer-events:none; z-index:100; animation:flash .45s ease-out forwards; }
+  body.flash-ok::after { box-shadow:inset 0 0 0 10px var(--ok); } body.flash-bad::after { box-shadow:inset 0 0 0 10px var(--out); }
+  @keyframes flash { from { opacity:1; } to { opacity:0; } }
+  @media (prefers-reduced-motion: reduce) { body.flash-ok::after, body.flash-bad::after { animation-duration:.01s; } } @media (max-width:760px) { .phone-only { display:inline; } }
   .statusbar .warn-s { color:#f0c36d; }
   svg.i.sm { width:11px; height:11px; vertical-align:-1px; }
   .kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:0 0 12px; }
@@ -257,6 +286,7 @@
   .logincard .btn { width:100%; min-height:34px; margin-top:4px; }
   #toast { position:fixed; bottom:40px; left:50%; transform:translate(-50%,8px); background:var(--chrome); color:#fff; padding:8px 16px; border-radius:4px; opacity:0; transition:opacity .2s, transform .2s; pointer-events:none; z-index:99; }
   #toast.show { opacity:1; transform:translate(-50%,0); }
+  #toast.show .toast-act { pointer-events:auto; }   /* the message itself lets clicks through; its button does not */
   .sheet .menu-list { display:flex; flex-direction:column; }
   .sheet .menu-list button { display:flex; align-items:center; gap:14px; background:none; border:0; font:inherit; font-size:12px; padding:12px 4px; border-bottom:1px solid var(--line-2); text-align:left; color:var(--ink); cursor:pointer; }
   @media (prefers-reduced-motion: reduce) { #toast { transition:none; } }
@@ -288,7 +318,12 @@
     .toolbar .acts { width:100%; } .toolbar .acts > .btn, .toolbar .acts > details { flex:1; } .toolbar .acts > details > summary { width:100%; }
     .search, .search input, .filters select { width:100%; }
     input, select, textarea { font-size:16px; min-height:38px; }
-    .btn { min-height:38px; padding:8px 12px; } .btn .k, kbd { display:none; }
+    .btn { min-height:44px; padding:8px 14px; } .btn .k, kbd { display:none; }
+    input, select, textarea { min-height:44px; } .field.row input[type=checkbox] { width:22px; height:22px; min-height:0; }
+    button.link, a.link { display:inline-flex; align-items:center; min-height:44px; padding:0 6px; }
+    details.rowmenu > summary { min-width:44px; min-height:44px; display:inline-grid; place-items:center; }
+    details.dd .menu > * { min-height:44px; }
+    .ttools .tf { height:40px; }
     .strip .v { font-size:17px; }
     dialog { width:100vw; max-width:100vw; margin:auto 0 0 0; border-radius:10px 10px 0 0; max-height:92vh; }
     dialog h2 { border-radius:10px 10px 0 0; }
@@ -415,6 +450,7 @@ const ICONS = {
   truck: '<path d="M2.5 6h11v10h-11zM13.5 9.5h4l3 3.5V16h-7"/><circle cx="6.5" cy="17.5" r="1.7"/><circle cx="17" cy="17.5" r="1.7"/>',
   doc: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
   disk: '<ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/>',
+  factory: '<path d="M3 20.5V10l5.5 3.2V10l5.5 3.2V5.5h7v15z"/><path d="M7 17h2M12 17h2M17 17h1.5"/>',
   tag: '<path d="M3.5 12.5 12 4h7.5v7.5L11 20z"/><circle cx="15.5" cy="8.5" r="1.4"/>',
   wrench: '<path d="M14.5 6.5a4 4 0 0 0 5 5l-8.5 8.5a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1-2-2z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/>',
@@ -451,13 +487,49 @@ document.addEventListener('click', e => {
   $$('details.dd[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('.menu > *')) d.open = false; });
 });
 function moreMenu(items, label = 'Më shumë') { return `<details class="dd"><summary class="btn">${label}</summary><div class="menu">${items}</div></details>`; }
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2600); }
+function toast(msg, action) {     // action: { label, run } shows a button in the toast (e.g. undo) and keeps it up 10 s
+  const t = $('#toast');
+  t.textContent = msg;
+  if (action) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'toast-act'; b.textContent = action.label;
+    b.onclick = () => { t.classList.remove('show'); action.run(); };
+    t.append(' ', b);
+  }
+  t.classList.add('show'); clearTimeout(toast.t);
+  toast.t = setTimeout(() => t.classList.remove('show'), action ? 10000 : 2600);
+}
+/* scan feedback that works with noise and gloves: a tone (two for an error), a buzz where the phone can, and a short flash */
+let audioCtx;
+function scanFeedback(ok) {
+  try {
+    audioCtx ??= new (window.AudioContext || window.webkitAudioContext)();
+    const tones = ok ? [[1320, 0, .09]] : [[330, 0, .14], [262, .18, .2]];
+    for (const [f, at, len] of tones) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = f; o.type = 'square'; g.gain.value = .06;
+      o.connect(g).connect(audioCtx.destination); o.start(audioCtx.currentTime + at); o.stop(audioCtx.currentTime + at + len);
+    }
+  } catch { /* no sound available */ }
+  navigator.vibrate?.(ok ? 60 : [120, 80, 120]);
+  document.body.classList.remove('flash-ok', 'flash-bad'); void document.body.offsetWidth;
+  document.body.classList.add(ok ? 'flash-ok' : 'flash-bad');
+}
+/* every label in a form is tied to its field, so screen readers and taps on the label find it */
+let labelSeq = 0;
+function linkLabels(root) {
+  $$('.field > label:not([for])', root).forEach(l => {
+    const f = l.parentElement.querySelector('input:not([type=checkbox]):not([type=hidden]), select, textarea');
+    if (!f) return;
+    f.id ||= `fld${++labelSeq}`;
+    l.htmlFor = f.id;
+  });
+}
 
 const state = { tab: 'dashboard', user: null, users: [], products: [], locations: [], stock: [], stockFilter: '', lowOnly: false,
   stockSort: { key: 'sku', dir: 1 }, movQ: '', movKind: '', movProduct: null,
   lead: store.get('vinex.lead', 14), insView: store.get('vinex.insView', 'reorder'), window: store.get('vinex.window', 90), insAll: false };
 const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','stock','Stoku'],['movements','Lëvizjet','moves','Stoku'],['counting','Plani i numërimit','clip','Stoku'],
-              ['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
+              ['production','Urdhrat e prodhimit','factory','Prodhimi'],['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
               ['an-overview','Përmbledhja','insights','Analitika'],['an-product','Analiza e artikullit','trend','Analitika'],
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
               ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-ml','Parashikimi (ML)','trend','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
@@ -577,9 +649,11 @@ document.addEventListener('keydown', e => {
 async function handleScan(code) {
   try {
     const r = await api('/lookup?code=' + encodeURIComponent(code));
+    scanFeedback(true);
     if (r.location_id) { toast('Lokacioni: ' + r.location); return; }
     state.stockFilter = r.sku; go('stock'); lotsDialog(r.id);
   } catch (e) {
+    scanFeedback(false);
     if (isAdmin() && confirm(`Kodi "${code}" nuk është në katalog.\n\nTë shtohet si artikull i ri me këtë barkod?`)) { await loadSuppliers(); productDialog(null, { barcode: code }); }
     else toast(e.message);
   }
@@ -640,6 +714,7 @@ function openDialog(html, onSubmit) {
   const form = $('form', dlg);
   const err = document.createElement('div'); err.className = 'err'; err.hidden = true; form.prepend(err);
   $('[data-cancel]', dlg)?.addEventListener('click', () => dlg.close());
+  linkLabels(dlg);
   form.onsubmit = async e => {
     e.preventDefault();
     if (form.dataset.busy) return;                // a second tap while saving does nothing
@@ -656,11 +731,12 @@ function openDialog(html, onSubmit) {
 
 /* ---------- overview ---------- */
 async function viewDashboard() {
-  const d = await api('/dashboard');
+  const [d, t] = await Promise.all([api('/dashboard'), api('/today').catch(() => null)]);
   const attention = d.low_count + d.out_count;
   $('#view').innerHTML = phead('Ballina', '', canMove() ? `<button class="btn primary" onclick="movementDialog('IN')">${icon('plus')}Pranim <span class="k">F2</span></button>
       <button class="btn" onclick="movementDialog('OUT')">${icon('minus')}Dalje <span class="k">F3</span></button>
       <button class="btn" onclick="movementDialog('TRANSFER')">${icon('moves')}Transferim <span class="k">F4</span></button>` : '') + `
+    ${todayPanel(t)}
     <div class="strip" style="--n:4">
       <div><div class="v">${fmt(d.products)}</div><div class="l">Artikuj aktivë</div></div>
       <div class="${d.out_count ? 'bad' : attention ? 'warn' : ''}"><div class="v">${attention}</div><div class="l">Në ose nën minimum${d.out_count ? `, ${d.out_count} pa stok` : ''}</div></div>
@@ -685,6 +761,7 @@ async function viewDashboard() {
       </div>
     </div>`;
   drawActivity($('#chart'), d.activity);
+  bindToday();
 }
 function drawActivity(el, a) {
   if (!a || a.every(x => !x.in && !x.out)) { el.innerHTML = '<div class="empty" style="padding:20px"><b>Pa pranime apo dalje</b>Shtyllat shfaqen këtu kur stoku lëviz.</div>'; return; }
@@ -799,7 +876,7 @@ function movementDialog(kind, presetPid, presetLot) {
       <div class="field"><label>Loti / numri i shkrirjes${kind === 'IN' ? '' : ' (opsional)'}</label><input name="lot" list="lots" autocomplete="off" value="${esc(presetLot || '')}" ${presetLot ? 'data-touched="1"' : ''}><datalist id="lots"></datalist></div>
     </div>
     <div class="field" id="weighrow" hidden><label>Ose peshoni: kg neto në peshore</label><input id="weigh" type="number" step="any" min="0" inputmode="decimal" placeholder="p.sh. 12,4"><div class="hint" id="weighinfo"></div></div>
-    ${kind === 'IN' ? '<div class="field"><label>Çmimi për njësi në € (opsional: mesatarizohet me koston e stokut)</label><input name="unit_cost" type="number" step="any" min="0" inputmode="decimal"></div>' : ''}
+    ${kind === 'IN' ? '<details class="morefields"><summary>Çmimi i blerjes (opsional)</summary><div class="field"><label>Çmimi për njësi në €, mesatarizohet me koston e stokut</label><input name="unit_cost" type="number" step="any" min="0" inputmode="decimal"></div></details>' : ''}
     ${kind === 'OUT' ? '<div class="field"><label>Klienti (opsional)</label><input name="customer" list="custlist" autocomplete="off" placeholder="Kujt i shkon malli"><datalist id="custlist"></datalist></div>' : ''}
     <div class="hint" id="avail"></div><div class="hint" id="fifo"></div>
     <div class="two">
@@ -820,7 +897,9 @@ function movementDialog(kind, presetPid, presetLot) {
     if (kind === 'IN' && v.unit_cost !== '') body.unit_cost = v.unit_cost;
     if (kind === 'OUT' && v.customer) body.customer = v.customer;
     const r = await api('/movements', { method: 'POST', body });
-    toast(r.message || 'U ruajt');
+    const what = { IN: 'Pranimi', OUT: 'Dalja', TRANSFER: 'Transferimi', ADJUST: 'Numërimi' }[kind];
+    if (r.ids?.length && !r.pending) toast(r.message || `${what} u ruajt: ${p.sku}, ${fmt(+(body.qty ?? body.counted))} ${UNIT(p.unit)}`, { label: 'Zhbëj', run: () => undoMovement(r.ids[0]) });
+    else toast(r.message || `${what} u ruajt`);
   });
   if (kind === 'OUT') loadCustomers().then(cs => { const dl = $('#custlist'); if (dl) dl.innerHTML = cs.filter(c => c.active).map(c => `<option value="${esc(c.name)}">`).join(''); });
   let detail = [], typical = null;
@@ -878,6 +957,10 @@ function movementDialog(kind, presetPid, presetLot) {
   setStep();
   fillLots(); hint();
   form.querySelector('[data-scan]').onclick = () => scanProduct(form);
+}
+async function undoMovement(id) {
+  try { await api(`/movements/${id}/undo`, { method: 'POST', body: {} }); toast('U zhbë: u regjistrua lëvizja e kundërt'); show(true); }
+  catch (e) { toast(e.message); }
 }
 function findProduct(val) {
   const v = (val || '').trim().toLowerCase();
@@ -1269,14 +1352,15 @@ async function applyCode(form, code) {   // product (barcode / SKU / Prodata cod
     const r = await api('/lookup?code=' + encodeURIComponent(code));
     if (r.location_id) {
       if (form.location_id) { form.location_id.value = r.location_id; form.location_id.dispatchEvent(new Event('change', { bubbles: true })); }
-      toast('Lokacioni: ' + r.location); return;
+      scanFeedback(true); toast('Lokacioni: ' + r.location); return;
     }
     form.product.value = productLabel(r);
     if (r.lot && form.lot) { form.lot.value = r.lot; form.lot.dataset.touched = '1'; }
     form.product.dispatchEvent(new Event('input', { bubbles: true }));
     (form.qty || form.counted)?.focus();
+    scanFeedback(true);
     toast('U gjet ' + r.sku);
-  } catch (e) { toast(e.message); }
+  } catch (e) { scanFeedback(false); toast(e.message); }
 }
 async function scanToSearch() {      // filters the stock list to the scanned product
   const code = await scanCode(); if (!code) return;
@@ -1396,7 +1480,7 @@ function barsChart(el, labels, series, { stacked = false, money: isMoney = false
     const tip = `${lab}: ` + series.map(s => `${s.label} ${isMoney ? money(s.values[i] || 0) : fmt(s.values[i] || 0)}`).join(', ');
     return `<g><title>${esc(tip)}</title>${out}${i % step === 0 ? `<text x="${left + i * bw + bw / 2}" y="${H - 6}" text-anchor="middle" font-size="10.5" fill="var(--faint)">${esc(lab)}</text>` : ''}</g>`;
   }).join('');
-  el.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img">${grid}${g}</svg>
+  el.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Vlera e pranuar dhe e dalë sipas javës">${grid}${g}</svg>
     <div class="legend">${series.map(s => `<span><i style="background:${s.color}"></i>${s.label}</span>`).join('')}</div>`;
 }
 function stockLineChart(el, days, minStock, unit) {
@@ -1837,6 +1921,10 @@ async function traceDialog(lot) {
         <td data-label="Ku shkoi" class="small">${p.customers.map(c => `${esc(c.name)}: ${fmt(c.qty)}`).join('<br>') || '—'}</td>
         <td data-label="Ku është tani" class="small">${Object.entries(p.on_hand).map(([l, q]) => `${esc(l)}: ${fmt(q)}`).join('<br>') || 'asgjë'}</td></tr>`).join('')}</tbody></table></div>`
       : '<div class="empty"><b>Asnjë lëvizje me këtë lot</b>Certifikatat mund të ruhen edhe para se malli të pranohet.</div>'}
+    ${t.made_from?.length ? `<h3 class="small" style="margin:14px 0 6px">Prodhuar nga</h3>${chainHtml(t.made_from.map(m => ({ lot: m.lot, qty: m.qty, unit: m.unit })),
+        { number: t.made_from[0].number, sku: t.products[0]?.sku || '', qty: t.products[0]?.received || 0, unit: t.products[0]?.unit }, { lot: t.lot, qty: t.products[0]?.received || 0 }, false)}` : ''}
+    ${t.used_in?.length ? `<h3 class="small" style="margin:14px 0 6px">U përdor në prodhim</h3><ul class="feed">${t.used_in.map(u => `<li><span class="k">${icon('factory')}</span><div><div class="sku">${esc(u.number)} → ${esc(u.sku)}</div>
+        <div class="t">${u.status === 'done' ? `loti <button type="button" class="link" data-trace="${esc(u.lot)}">${esc(u.lot)}</button>, ${fmt(u.qty)} ${esc(UNIT(u.unit))}` : 'në punë'}</div></div><div></div></li>`).join('')}</ul>` : ''}
     <h3 class="small" style="margin:14px 0 6px">Certifikatat dhe dokumentet (p.sh. EN 10204 3.1)</h3>
     ${t.files.length ? `<ul class="feed">${t.files.map(f => `<li><span class="k">${icon('doc')}</span><div><div><a href="/api/lots/files/${f.id}" target="_blank" rel="noopener">${esc(f.filename)}</a></div>
       <div class="t">${kb(f.size)}${f.sku ? ' · ' + esc(f.sku) : ''} · ${esc(f.uploaded_by)}, ${esc(when(f.created_at))}${f.note ? ' · ' + esc(f.note) : ''}</div></div>
@@ -2106,7 +2194,7 @@ state.auQ = ''; state.auE = '';
 async function viewAudit() {
   $('#view').innerHTML = phead('Historiku i ndryshimeve', 'Kush ndryshoi çfarë: artikujt, çmimet, përdoruesit, cilësimet, porositë') + `
     <div class="filters"><div class="search">${icon('search')}<input type="search" id="auq" placeholder="Kërko shifrën, përdoruesin, vlerën" value="${esc(state.auQ)}"></div>
-      <select id="aue"><option value="">Të gjitha</option>${Object.entries(ENTITY).map(([k, l]) => `<option value="${k}" ${state.auE === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <select id="aue" aria-label="Lloji i ndryshimit"><option value="">Të gjitha</option>${Object.entries(ENTITY).map(([k, l]) => `<option value="${k}" ${state.auE === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
     <section class="panel tablewrap" id="autable"></section>
     <p class="muted small">Lëvizjet e stokut nuk shfaqen këtu: ato janë historiku i tyre, te Lëvizjet.</p>`;
   const val = v => v === null || v === undefined || v === '' ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v);
@@ -2556,7 +2644,7 @@ function enhanceTables(root = $('#view')) {
     });
   });
 }
-new MutationObserver(() => enhanceTables()).observe($('#view'), { childList: true, subtree: true });
+new MutationObserver(() => { enhanceTables(); linkLabels($('#view')); }).observe($('#view'), { childList: true, subtree: true });
 
 /* ---------- learned forecasts (ML) ---------- */
 const PATTERN_PILL = { smooth: 'ok', erratic: 'low', intermittent: 'info', lumpy: 'out', none: 'off' };
@@ -2619,11 +2707,153 @@ async function mlDialog(pid) {
   if (!dlg.open) dlg.showModal();
 }
 
+/* ---------- production orders: wire rod in, bolts out, heat numbers carried through ---------- */
+const PROD_STATUS = { planned: ['info', 'I planifikuar'], started: ['low', 'Në punë'], done: ['ok', 'Përfunduar'], cancelled: ['off', 'Anuluar'] };
+state.prodAll = false;
+const qtyU = (q, u) => `${fmt(q)}<span class="unit">${esc(UNIT(u))}</span>`;
+async function viewProduction() {
+  const list = await api('/production' + (state.prodAll ? '' : '?status=open'));
+  state.rowOpen = id => productionDialog(+id);
+  $('#view').innerHTML = phead('Urdhrat e prodhimit', 'Nga lënda e parë te produkti i gatshëm, me numrin e shkrirjes', isAdmin() ? `<button class="btn primary" onclick="productionNewDialog()">${icon('plus')}Urdhër i ri</button>` : '') + `
+    <div class="filters"><div class="seg" role="group" aria-label="Shfaq"><button data-pa="0" class="${!state.prodAll ? 'on' : ''}">Të hapura</button><button data-pa="1" class="${state.prodAll ? 'on' : ''}">Të gjitha</button></div></div>
+    <section class="panel tablewrap">${list.length ? `<table class="cards" data-key="production"><thead><tr><th>Urdhri</th><th>Artikulli</th><th class="num">Për t'u prodhuar</th><th>Lënda</th><th>Statusi</th><th class="num">Prodhuar</th><th class="num">Rendimenti</th></tr></thead><tbody>
+      ${list.map(o => `<tr data-open="${o.id}"><td><span class="sku">${esc(o.number)}</span><div class="sub">${esc(when(o.created_at))}</div></td>
+        <td data-label="Artikulli"><div class="sku">${esc(o.sku)}</div><div class="sub">${esc(o.name)}</div></td>
+        <td data-label="Për t'u prodhuar" class="num" data-sort="${o.qty}">${qtyU(o.qty, o.unit)}</td>
+        <td data-label="Lënda" class="small">${o.material_sku ? `${esc(o.material_sku)}<div class="sub">${o.material_used ? `marrë ${fmt(o.material_used)}` : `nevojiten ${fmt(o.material_planned)}`} ${esc(UNIT(o.material_unit))}</div>` : '—'}</td>
+        <td data-label="Statusi"><span class="pill ${PROD_STATUS[o.status][0]}">${PROD_STATUS[o.status][1]}</span></td>
+        <td data-label="Prodhuar" class="num" data-sort="${o.produced_qty ?? ''}">${o.produced_qty != null ? qtyU(o.produced_qty, o.unit) : '—'}</td>
+        <td data-label="Rendimenti" class="num" data-sort="${o.yield_pct ?? ''}" title="Lënda sipas normës ÷ lënda e marrë realisht">${o.yield_pct != null ? fmt(o.yield_pct) + '%' : '—'}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>${state.prodAll ? 'Ende pa urdhra prodhimi' : 'Asnjë urdhër i hapur'}</b>${isAdmin() ? 'Planifikoni një urdhër: zgjidhni artikullin dhe sasinë, lënda e nevojshme llogaritet nga norma.' : 'Administratori planifikon urdhrat; ju i filloni dhe i përfundoni këtu.'}</div>`}</section>
+    <p class="muted small">Kur urdhri fillon, lënda merret lot pas loti (shkrirja më e vjetër e para) dhe lidhet me urdhrin. Loti i produktit të gatshëm mban mend nga cilat shkrirje u bë: gjurmimi i lotit e tregon në të dy drejtimet.</p>`;
+  $$('[data-pa]').forEach(b => b.onclick = () => { state.prodAll = b.dataset.pa === '1'; viewProduction(); });
+}
+function productionNewDialog() {
+  const made = state.products.filter(p => p.active && p.material_id);
+  const cid = newId();
+  const { form } = openDialog(`<form><h2>Urdhër i ri prodhimi</h2>
+    ${made.length ? '' : '<div class="note">Asnjë artikull nuk ka lëndë të parë. Te Artikujt → Ndrysho, plotësoni "Prodhohet nga" (ose miratoni një normë teknike).</div>'}
+    <div class="field"><label>Artikulli që prodhohet</label><select name="product_id" required>${made.map(p => `<option value="${p.id}">${esc(productLabel(p))}</option>`).join('')}</select></div>
+    <div class="two"><div class="field"><label>Sasia</label><input name="qty" type="number" min="1" step="any" inputmode="decimal" required></div>
+      <div class="field"><label>Shënim (klienti, porosia)</label><input name="note"></div></div>
+    <div class="hint" id="pneed"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary" ${made.length ? '' : 'disabled'}>Planifiko urdhrin</button></div></form>`,
+    async v => {
+      const r = await api('/production', { method: 'POST', body: { product_id: +v.product_id, qty: v.qty, note: v.note, client_id: cid } });
+      toast(`${r.number} u planifikua`); state.tab = 'production';
+    });
+  const need = () => {
+    const p = made.find(x => x.id === +form.product_id.value), m = p && state.products.find(x => x.id === p.material_id), q = +form.qty.value;
+    form.qty.step = p?.unit === 'pcs' ? '1' : 'any';
+    const onHand = m ? (state.stock.find(s => s.id === m.id)?.total || 0) : 0;
+    $('#pneed').innerHTML = p && m && q ? `Nevojiten rreth <b>${fmt(Math.round(q / 1000 * p.material_per_1000 * 100) / 100)} ${esc(UNIT(m.unit))}</b> ${esc(m.sku)} (pa skrapin e normës). Në stok: ${fmt(onHand)} ${esc(UNIT(m.unit))}.` : '';
+  };
+  form.addEventListener('input', need); form.addEventListener('change', need); need();
+}
+/* the chain: heats taken -> the order -> the finished lot; the one bold element of this page */
+function chainHtml(heats, order, lot, planned) {
+  return `<div class="chain" role="group" aria-label="Zinxhiri i gjurmimit">
+    <div class="node heats">${heats.length ? heats.map(h => `<button type="button" class="heat" data-trace="${esc(h.lot)}" title="Gjurmo shkrirjen ${esc(h.lot)}">
+        <b>${esc(h.lot || 'pa lot')}</b><span>${fmt(h.qty)} ${esc(UNIT(h.unit))}${h.certificates ? ' · 3.1' : ''}</span></button>`).join('')
+      : `<div class="muted small">${planned ? 'Lënda zgjidhet kur urdhri fillon' : 'Pa lëndë'}</div>`}</div>
+    <div class="arrow" aria-hidden="true">${icon('chevron')}</div>
+    <div class="node order"><b>${esc(order.number)}</b><span>${esc(order.sku)}</span><span>${fmt(order.qty)} ${esc(UNIT(order.unit))}</span></div>
+    <div class="arrow" aria-hidden="true">${icon('chevron')}</div>
+    <div class="node lot ${lot ? '' : 'pending'}">${lot ? `<button type="button" class="link" data-trace="${esc(lot.lot)}"><b>${esc(lot.lot)}</b></button><span>${fmt(lot.qty)} ${esc(UNIT(order.unit))}</span>${lot.where ? `<span>${esc(lot.where)}</span>` : ''}`
+      : `<b>Loti i gatshëm</b><span class="muted">pas përfundimit</span>`}</div></div>`;
+}
+async function productionDialog(id) {
+  const o = await api('/production/' + id);
+  const taken = {};
+  o.movements.filter(m => m.product_id === o.material_id && m.qty < 0).forEach(m => { taken[m.lot] = (taken[m.lot] || 0) - m.qty; });
+  const certs = Object.fromEntries(o.material_lots.map(l => [l.lot, l.certificates]));
+  const heats = Object.entries(taken).map(([lot, qty]) => ({ lot, qty, unit: o.material_unit, certificates: certs[lot] }));
+  const made = o.movements.find(m => m.product_id === o.product_id && m.qty > 0);
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<form method="dialog"><h2>Urdhri i prodhimit · ${esc(o.number)}</h2>
+    <p style="margin:-6px 0 12px"><span class="pill ${PROD_STATUS[o.status][0]}">${PROD_STATUS[o.status][1]}</span>
+      <span class="muted small">${esc(o.name)} · planifikuar nga ${esc(o.created_by)}, ${esc(when(o.created_at))}${o.started_by ? ` · filloi ${esc(o.started_by)}` : ''}${o.finished_by ? ` · përfundoi ${esc(o.finished_by)}` : ''}${o.note ? ` · ${esc(o.note)}` : ''}</span></p>
+    ${chainHtml(heats, o, made ? { lot: made.lot, qty: made.qty, where: made.location } : null, o.status === 'planned')}
+    <dl class="kv" style="margin-top:14px">
+      ${o.material_sku ? `<dt>Lënda sipas normës</dt><dd>${qtyU(o.material_planned, o.material_unit)} ${esc(o.material_sku)} për ${fmt(o.qty)} ${esc(UNIT(o.unit))}</dd>
+      <dt>Lënda e marrë</dt><dd>${o.material_used ? qtyU(o.material_used, o.material_unit) : '—'}</dd>` : ''}
+      ${o.produced_qty != null ? `<dt>Prodhuar</dt><dd>${qtyU(o.produced_qty, o.unit)}</dd>` : ''}
+      ${o.yield_pct != null ? `<dt>Rendimenti</dt><dd class="${o.yield_pct < 90 ? 'late' : ''}">${fmt(o.yield_pct)}% <span class="muted small">(lënda sipas normës për sasinë e prodhuar ÷ lënda e marrë)</span></dd>` : ''}
+    </dl>
+    <div class="actions" style="flex-wrap:wrap">
+      ${isAdmin() && o.status === 'planned' ? '<button type="button" class="btn" data-pcancel style="margin-right:auto">Anulo urdhrin</button>' : ''}
+      <button class="btn">Mbyll</button>
+      ${canMove() && o.status === 'planned' ? '<button type="button" class="btn primary" data-pstart>Fillo: merr lëndën</button>' : ''}
+      ${canMove() && o.status === 'started' ? '<button type="button" class="btn primary" data-pfinish>Përfundo: prano produktin</button>' : ''}</div></form>`;
+  wideDialog();
+  $('[data-pstart]', dlg)?.addEventListener('click', () => productionStartDialog(o));
+  $('[data-pfinish]', dlg)?.addEventListener('click', () => productionFinishDialog(o));
+  $('[data-pcancel]', dlg)?.addEventListener('click', async () => {
+    if (!confirm(`Të anulohet ${o.number}?`)) return;
+    try { await api(`/production/${o.id}/cancel`, { method: 'POST', body: {} }); dlg.close(); toast(`${o.number} u anulua`); show(true); } catch (e) { toast(e.message); }
+  });
+  if (!dlg.open) dlg.showModal();
+}
+/* raw material lines: oldest heat first, filled up to what the order needs; the operator adjusts to what was really taken */
+function lotLines(o, fill) {
+  let left = fill;
+  return o.material_lots.map((l, i) => { const take = Math.max(0, Math.min(l.qty, left)); left -= take;
+    return `<tr><td><b>${esc(l.lot || 'pa lot')}</b>${l.certificates ? ' <span class="tag" title="Ka certifikatë">3.1</span>' : ''}<div class="sub">${esc(l.location)} · ${fmt(l.qty)} ${esc(UNIT(o.material_unit))}${l.first_in ? ` · ${dmy(l.first_in)}` : ''}</div></td>
+      <td class="q"><input name="lq_${i}" type="number" min="0" step="any" inputmode="decimal" value="${take ? Math.round(take * 1000) / 1000 : ''}" aria-label="Sasia nga loti ${esc(l.lot)}"></td><td></td><td></td></tr>`; }).join('');
+}
+const lotPayload = (o, f) => o.material_lots.map((l, i) => ({ location_id: l.location_id, lot: l.lot, qty: f['lq_' + i]?.value })).filter(l => +l.qty > 0);
+function productionStartDialog(o) {
+  const cid = newId();
+  const { form } = openDialog(`<form><h2>Fillo · ${esc(o.number)}</h2>
+    <p class="muted" style="margin:-6px 0 10px">${fmt(o.qty)} ${esc(UNIT(o.unit))} ${esc(o.sku)}. Sipas normës nevojiten <b>${fmt(o.material_planned)} ${esc(UNIT(o.material_unit))}</b> ${esc(o.material_sku)}. Shkrirja më e vjetër është e para; ndryshoni sasitë sipas asaj që merret realisht.</p>
+    ${o.material_lots.length ? `<table class="polines"><thead><tr><th>Loti / shkrirja</th><th>Merr</th><th></th><th></th></tr></thead><tbody>${lotLines(o, o.material_planned)}</tbody></table>`
+      : `<div class="err">Nuk ka ${esc(o.material_sku)} në stok. Pranoni lëndën së pari.</div>`}
+    <div class="hint" id="ptot"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary" ${o.material_lots.length ? '' : 'disabled'}>Regjistro marrjen e lëndës</button></div></form>`,
+    async (v, f) => {
+      await api(`/production/${o.id}/start`, { method: 'POST', body: { lots: lotPayload(o, f), client_id: cid } });
+      toast(`${o.number} filloi`); state.tab = 'production';
+    });
+  wideDialog();
+  const tot = () => { const t = lotPayload(o, form).reduce((a, l) => a + +l.qty, 0);
+    $('#ptot').innerHTML = `Gjithsej: <b>${fmt(Math.round(t * 1000) / 1000)} ${esc(UNIT(o.material_unit))}</b> nga ${fmt(o.material_planned)} sipas normës${t > o.material_planned * 1.15 ? ' · <span class="late">shumë më tepër se norma</span>' : ''}`; };
+  form.addEventListener('input', tot); tot();
+}
+function productionFinishDialog(o) {
+  const cid = newId();
+  const locs = state.locations.filter(l => l.active);
+  const guess = locs.find(l => /gatsh|finish|paket|pack/i.test(l.name)) || locs[0];
+  const { form } = openDialog(`<form><h2>Përfundo · ${esc(o.number)}</h2>
+    <div class="two"><div class="field"><label>Copë të mira të prodhuara</label><input name="qty" type="number" min="1" step="${o.unit === 'pcs' ? '1' : 'any'}" inputmode="decimal" required value="${o.qty}"></div>
+      <div class="field"><label>Ku shkon produkti</label><select name="location_id">${locs.map(l => `<option value="${l.id}" ${l.id === guess?.id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select></div></div>
+    <div class="field"><label>Loti i produktit (mbahet lidhja me shkrirjet)</label><input name="lot" value="${esc(o.number)}" autocomplete="off"></div>
+    ${o.material_lots.length ? `<details class="morefields"><summary>U mor lëndë shtesë gjatë punës?</summary><table class="polines"><tbody>${lotLines(o, 0)}</tbody></table></details>` : ''}
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Prano produktin</button></div></form>`,
+    async (v, f) => {
+      const r = await api(`/production/${o.id}/finish`, { method: 'POST', body: { qty: v.qty, location_id: +v.location_id, lot: v.lot, extra_lots: lotPayload(o, f), client_id: cid } });
+      toast(`${o.number} përfundoi · loti ${r.lot}`); state.tab = 'production';
+    });
+  wideDialog();
+}
+
+/* ---------- "Sot": what this person should do now ---------- */
+const TODAY_GO = { purchases: () => { state.poFilter = 'open'; }, production: () => { state.prodAll = false; }, counting: () => { state.planAll = false; },
+  'an-reorder': () => { state.insAll = false; }, costing: () => { state.costFilter = 'pending'; } };
+function todayPanel(t) {
+  if (!t || t.role === 'viewer') return '';
+  return `<section class="today" aria-labelledby="today-h"><h2 id="today-h">Sot</h2>${t.items.length ? `<ul>${t.items.map(i => `<li class="sev-${i.severity}">
+      <button type="button" data-today="${esc(i.tab)}"><span class="cnt">${fmt(i.count)}</span><span class="lbl">${esc(i.label)}${i.hint ? `<small>${esc(i.hint)}</small>` : ''}</span>${icon('chevron')}</button></li>`).join('')}</ul>`
+    : '<p class="today-empty">Asgjë nuk pret për ju sot.</p>'}</section>`;
+}
+function bindToday() {
+  $$('[data-today]').forEach(b => b.onclick = () => { TODAY_GO[b.dataset.today]?.(); go(b.dataset.today); });
+}
+
 const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
   'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
   purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups, counting: viewCounting, 'an-customers': viewAnCustomers,
-  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
+  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

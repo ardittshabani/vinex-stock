@@ -22,9 +22,13 @@ Built one at a time. Each item lands on the Insights page unless noted.
 
 - [x] **ML module**: forecast method chosen per product by backtesting (incl. Croston / TSB for intermittent demand), demand patterns, unusual-quantity warning at booking, customer order rhythm, supplier lead-time spread in safety stock
 
+- [x] **Production orders and heat traceability**: material taken per heat (oldest first), finished lot linked to its heats, yield against the norm
+- [x] **UX**: role-based *Sot* list on the home page, undo after booking, scan sound/buzz/flash, 44 px phone targets, WCAG AA contrast and labels
+
 ## Next
+- [ ] **Pack sizes with their own barcodes** (box of 500, pallet) so one scan books a full box
+- [ ] **Count differences with a reason** (damage, wrong item, not booked) and sales-order reservation
 - [ ] **Seasonal forecast**: add yearly seasonality (Holt-Winters) once there are two years of history
-- [ ] **Heat traceability through production**: link each finished-goods lot to the wire-rod heat it was made from (needs production orders)
 - [ ] **Products used together**: which items are issued on the same reference (bolt + nut + washer kits)
 
 ## Later (needs more data or other systems)

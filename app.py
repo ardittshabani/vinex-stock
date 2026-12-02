@@ -19,7 +19,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta
 
-from flask import Flask, Response, g, got_request_exception, jsonify, request, send_from_directory, stream_with_context
+from flask import Flask, Response, g, got_request_exception, has_request_context, jsonify, request, send_from_directory, stream_with_context
 
 import analytics
 import auth
@@ -564,6 +564,30 @@ def m007_stock_balances(db):
     db.execute("INSERT INTO settings(key, value) VALUES ('balances_built', '1')")
 
 
+def m008_production_orders(db):
+    """Production orders: wire rod (or any raw material) consumed, finished goods produced, linked by order,
+    so a finished lot traces back to the heat numbers it was made from."""
+    db.execute("""CREATE TABLE IF NOT EXISTS production_orders(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        number TEXT NOT NULL UNIQUE,
+        product_id INTEGER NOT NULL REFERENCES products(id),
+        qty REAL NOT NULL,
+        material_id INTEGER REFERENCES products(id),
+        material_planned REAL,
+        status TEXT NOT NULL DEFAULT 'planned' CHECK(status IN ('planned','started','done','cancelled')),
+        lot TEXT NOT NULL DEFAULT '',
+        produced_qty REAL,
+        note TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        started_by TEXT, started_at TEXT,
+        finished_by TEXT, finished_at TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_production_status ON production_orders(status)")
+    if not migrations.has_column(db, "movements", "production_id"):
+        db.execute("ALTER TABLE movements ADD COLUMN production_id INTEGER REFERENCES production_orders(id)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_mov_production ON movements(production_id) WHERE production_id IS NOT NULL")
+
+
 # (number, what it does, function, runs inside a transaction). Append only; never renumber a released migration.
 MIGRATIONS = [
     (1, "base schema", m001_base_schema, True),
@@ -573,6 +597,7 @@ MIGRATIONS = [
     (5, "stocktake counts from adjustment notes", m005_counts_backfill, True),
     (6, "cost history", m006_cost_history, True),
     (7, "running stock totals", m007_stock_balances, True),
+    (8, "production orders", m008_production_orders, True),
 ]
 
 
@@ -813,13 +838,15 @@ def available(db, product_id, location_id, lot=""):
 
 
 def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None,
-                    unit_cost=None, customer=None, po_line_id=None):
+                    unit_cost=None, customer=None, po_line_id=None, production_id=None):
     cur = db.execute(
         """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id,
-                                 unit_cost, customer_id, po_line_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id, unit_cost, customer, po_line_id),
+                                 unit_cost, customer_id, po_line_id, production_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id, unit_cost, customer, po_line_id, production_id),
     )
+    if has_request_context():                  # remembered for "Zhbëj" (undo); scripts such as seed_demo run without a request
+        g.booked = getattr(g, "booked", []) + [cur.lastrowid]
     return cur.lastrowid
 
 
@@ -1271,7 +1298,7 @@ def dashboard():
 MOVEMENT_SELECT = """SELECT m.id, m.created_at, m.kind, m.qty, m.lot, m.reference, m.note, m.operator,
        m.transfer_id, m.prodata_synced, m.product_id, m.reversal_of,
        EXISTS(SELECT 1 FROM movements r WHERE r.reversal_of = m.id) AS reversed,
-       m.unit_cost, m.customer_id, c.name AS customer, m.po_line_id,
+       m.unit_cost, m.customer_id, c.name AS customer, m.po_line_id, m.production_id,
        p.sku, p.name AS product, p.unit, p.prodata_code, l.name AS location
        FROM movements m JOIN products p ON p.id=m.product_id JOIN locations l ON l.id=m.location_id
        LEFT JOIN customers c ON c.id=m.customer_id"""
@@ -1381,6 +1408,8 @@ def post_movement():
                        (pid, lid, lot or "", have, counted, mid, operator))
             if mid is None:
                 result, status = {"ok": True, "changed": False, "message": "Numërimi përputhet me sistemin - nuk nevojitet korrigjim"}, 200
+        if getattr(g, "booked", None):
+            result["ids"] = g.booked                   # lets the page offer "Zhbëj" (undo) for a short while
         resp = remember(db, key, status, result)
         db.execute("COMMIT")
     except Exception:
@@ -1400,6 +1429,45 @@ def reverse_movement(mid):
     reason = text(request.get_json(force=True) or {}, "note")
     db.execute("BEGIN IMMEDIATE")
     try:
+        new_ids = book_reversal(db, mid, reason)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True, reversal_ids=new_ids), 201
+
+
+UNDO_SECONDS = 120
+
+
+@app.post("/api/movements/<int:mid>/undo")
+def undo_movement(mid):
+    """Staff and admin: take back your own booking within 2 minutes (a wrong product or quantity noticed at once).
+    It books the reversal just like Storno; after 2 minutes only an admin can reverse."""
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        m = db.execute("SELECT * FROM movements WHERE id=?", (mid,)).fetchone()
+        if not m:
+            raise ApiError("Lëvizja nuk u gjet", 404)
+        if m["operator"] != g.user["username"]:
+            raise ApiError("Mund të zhbëni vetëm lëvizjet tuaja", 403)
+        if m["production_id"]:
+            raise ApiError("Lëvizjet e një urdhri prodhimi ndryshohen te urdhri")
+        fresh = db.execute("SELECT ? >= datetime('now','localtime', ?)", (m["created_at"], f"-{UNDO_SECONDS} seconds")).fetchone()[0]
+        if not fresh:
+            raise ApiError("Koha për ta zhbërë kaloi (2 minuta). Administratori mund ta stornojë.")
+        new_ids = book_reversal(db, mid, "Zhbërë nga " + g.user["username"])
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True, reversal_ids=new_ids), 201
+
+
+def book_reversal(db, mid, reason):
+    """Book the opposite movement(s) - both legs of a transfer - inside the caller's transaction."""
+    if True:
         m = db.execute("SELECT * FROM movements WHERE id=?", (mid,)).fetchone()
         if not m:
             raise ApiError("Lëvizja nuk u gjet", 404)
@@ -1428,11 +1496,7 @@ def reverse_movement(mid):
         db.executemany("DELETE FROM counts WHERE movement_id = ?", [(r["id"],) for r in legs])
         if m["po_line_id"]:                    # a reversed goods receipt is open again on its purchase order
             refresh_po_status(db, db.execute("SELECT po_id FROM po_lines WHERE id=?", (m["po_line_id"],)).fetchone()["po_id"])
-        db.execute("COMMIT")
-    except Exception:
-        db.execute("ROLLBACK")
-        raise
-    return jsonify(ok=True, reversal_ids=new_ids), 201
+        return new_ids
 
 
 # ---------------------------------------------------------------- CSV import / export
@@ -2565,6 +2629,246 @@ def ml_customers():
     return jsonify(ml.customer_rhythm(get_db()))
 
 
+# ---------------------------------------------------------------- production orders
+# planned -> started (raw material consumed, lot by lot, oldest heat first) -> done (finished goods booked in, as a lot
+# that remembers the heats it was made from). Material per 1,000 and scrap come from the product's approved norm.
+def material_plan(db, product, qty):
+    """(material_id, quantity of material needed incl. scrap) for qty units of product, or (None, None)."""
+    if not product["material_id"] or not product["material_per_1000"]:
+        return None, None
+    norm = db.execute("SELECT scrap_pct FROM norm_versions WHERE product_id=? AND status='approved'", (product["id"],)).fetchone()
+    scrap = (norm["scrap_pct"] if norm else 0) or 0
+    return product["material_id"], round(qty / 1000 * product["material_per_1000"] * (1 + scrap / 100), 3)
+
+
+PROD_SELECT = f"""SELECT o.*, p.sku, p.name, p.unit, p.kg_per_1000, m.sku AS material_sku, m.name AS material_name, m.unit AS material_unit,
+       COALESCE((SELECT -SUM(qty) FROM movements WHERE production_id=o.id AND product_id=o.material_id), 0) AS material_used
+       FROM production_orders o JOIN products p ON p.id=o.product_id LEFT JOIN products m ON m.id=o.material_id"""
+
+
+def production_dict(db, row):
+    d = dict(row)
+    d["material_used"] = round(d["material_used"] or 0, 3)
+    theory = None
+    if d["material_id"] and d["produced_qty"]:
+        p = db.execute("SELECT material_per_1000 FROM products WHERE id=?", (d["product_id"],)).fetchone()
+        theory = d["produced_qty"] / 1000 * (p["material_per_1000"] or 0)
+    d["material_theory"] = round(theory, 3) if theory else None
+    d["yield_pct"] = round(theory / d["material_used"] * 100, 1) if theory and d["material_used"] else None
+    return d
+
+
+@app.get("/api/production")
+def list_production():
+    db = get_db()
+    where = "WHERE o.status IN ('planned','started')" if request.args.get("status") == "open" else ""
+    rows = db.execute(PROD_SELECT + f" {where} ORDER BY o.id DESC LIMIT 500").fetchall()
+    return jsonify([production_dict(db, r) for r in rows])
+
+
+@app.get("/api/production/<int:oid>")
+def get_production(oid):
+    db = get_db()
+    row = db.execute(PROD_SELECT + " WHERE o.id=?", (oid,)).fetchone()
+    if not row:
+        raise ApiError("Urdhri nuk u gjet", 404)
+    d = production_dict(db, row)
+    d["movements"] = [dict(r) for r in db.execute(MOVEMENT_SELECT + " WHERE m.production_id=? ORDER BY m.id", (oid,))]
+    # raw material available, oldest lot first, for the start form
+    d["material_lots"] = [dict(r) for r in db.execute(
+        """SELECT b.location_id, l.name AS location, b.lot, ROUND(b.qty, 3) AS qty,
+                  (SELECT MIN(created_at) FROM movements m WHERE m.product_id=b.product_id AND m.location_id=b.location_id AND m.lot=b.lot AND m.qty > 0) AS first_in,
+                  (SELECT COUNT(*) FROM lot_files f WHERE f.lot = b.lot) AS certificates
+           FROM stock_balances b JOIN locations l ON l.id=b.location_id
+           WHERE b.product_id=? AND b.qty > 0.0005 ORDER BY first_in, b.lot""", (row["material_id"],))] if row["material_id"] else []
+    return jsonify(d)
+
+
+@app.post("/api/production")
+def create_production():
+    """Admin: plan an order for a quantity of a finished product."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        p = require_product(db, d.get("product_id"))
+        qty = num(d.get("qty"), "Sasia", 0.001)
+        check_whole(db, p["id"], qty)
+        mat, planned = material_plan(db, p, qty)
+        year = date.today().year
+        last = db.execute("SELECT number FROM production_orders WHERE number LIKE ? ORDER BY id DESC LIMIT 1", (f"PR-{year}-%",)).fetchone()
+        number = f"PR-{year}-{(int(last['number'].rsplit('-', 1)[1]) + 1) if last else 1:04d}"
+        cur = db.execute("""INSERT INTO production_orders(number, product_id, qty, material_id, material_planned, note, created_by, lot)
+                            VALUES (?,?,?,?,?,?,?,?)""", (number, p["id"], qty, mat, planned, text(d, "note"), g.user["username"], number))
+        audit(db, "production", cur.lastrowid, "create", number, product=p["sku"], qty=qty)
+        resp = remember(db, key, 201, {"id": cur.lastrowid, "number": number})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+def production_for_update(db, oid, allowed):
+    o = db.execute("SELECT * FROM production_orders WHERE id=?", (oid,)).fetchone()
+    if not o:
+        raise ApiError("Urdhri nuk u gjet", 404)
+    if o["status"] not in allowed:
+        raise ApiError({"planned": "Urdhri ende nuk ka filluar", "started": "Urdhri ka filluar tashmë", "done": "Urdhri është përfunduar",
+                        "cancelled": "Urdhri është anuluar"}[o["status"]])
+    return o
+
+
+def consume_lots(db, o, lots, operator):
+    """Book the raw material taken for the order, lot by lot (each lot is a heat number)."""
+    used = 0
+    for i, l in enumerate(lots if isinstance(lots, list) else [], start=1):
+        if not isinstance(l, dict) or l.get("qty") in (None, "", 0, "0"):
+            continue
+        qty = num(l.get("qty"), f"Sasia e lëndës (rreshti {i})", 0.001)
+        lid, lot = l.get("location_id"), text(l, "lot")
+        require_location(db, lid)
+        have = available(db, o["material_id"], lid, lot)
+        if qty > have + 1e-9:
+            raise ApiError(f"Lënda në lotin {lot or '(pa lot)'}: {have:g} në dispozicion, {qty:g} të kërkuara")
+        insert_movement(db, o["material_id"], lid, "OUT", -qty, lot, o["number"], "Lëndë për prodhim", operator, production_id=o["id"])
+        used += qty
+    return used
+
+
+@app.post("/api/production/<int:oid>/start")
+def start_production(oid):
+    """Staff and admin: take the raw material out for the order. Body: lots [{location_id, lot, qty}], client_id."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        o = production_for_update(db, oid, ("planned",))
+        used = consume_lots(db, o, d.get("lots"), g.user["username"]) if o["material_id"] else 0
+        if o["material_id"] and not used:
+            raise ApiError("Zgjidhni lëndën (lotin dhe sasinë) që merrni për këtë urdhër")
+        db.execute("UPDATE production_orders SET status='started', started_by=?, started_at=datetime('now','localtime') WHERE id=?",
+                   (g.user["username"], oid))
+        audit(db, "production", oid, "start", o["number"], material_used=used)
+        resp = remember(db, key, 201, {"ok": True, "material_used": used})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+@app.post("/api/production/<int:oid>/finish")
+def finish_production(oid):
+    """Staff and admin: book the good pieces in. Body: qty, location_id, lot (default: the order number),
+    extra_lots (more material taken during the run), client_id."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        o = production_for_update(db, oid, ("started",))
+        if o["material_id"]:
+            consume_lots(db, o, d.get("extra_lots"), g.user["username"])
+        qty = num(d.get("qty"), "Sasia e prodhuar", 0.001)
+        check_whole(db, o["product_id"], qty)
+        lid = d.get("location_id")
+        require_location(db, lid)
+        lot = text(d, "lot") or o["number"]
+        p = db.execute("SELECT standard_cost, unit_cost FROM products WHERE id=?", (o["product_id"],)).fetchone()
+        cost = p["standard_cost"]
+        if cost is None and o["material_id"]:      # no standard cost: at least the material it took
+            m_cost = db.execute("SELECT unit_cost FROM products WHERE id=?", (o["material_id"],)).fetchone()["unit_cost"]
+            used = db.execute("SELECT -SUM(qty) FROM movements WHERE production_id=? AND product_id=?", (oid, o["material_id"])).fetchone()[0] or 0
+            cost = round(used * m_cost / qty, 8) if m_cost is not None else None
+        cost = receipt_cost(db, o["product_id"], qty, cost, f"Prodhimi {o['number']}")
+        insert_movement(db, o["product_id"], lid, "IN", qty, lot, o["number"], "Prodhuar", g.user["username"], unit_cost=cost, production_id=oid)
+        db.execute("""UPDATE production_orders SET status='done', produced_qty=?, lot=?, finished_by=?, finished_at=datetime('now','localtime')
+                      WHERE id=?""", (qty, lot, g.user["username"], oid))
+        audit(db, "production", oid, "finish", o["number"], produced=qty, lot=lot)
+        resp = remember(db, key, 201, {"ok": True, "lot": lot})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+@app.post("/api/production/<int:oid>/cancel")
+def cancel_production(oid):
+    """Admin: cancel an order that has not started."""
+    db = get_db()
+    o = production_for_update(db, oid, ("planned",))
+    db.execute("UPDATE production_orders SET status='cancelled' WHERE id=?", (oid,))
+    audit(db, "production", oid, "cancel", o["number"])
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- "Sot": what each role should do now
+@app.get("/api/today")
+def today_list():                       # not cached as a whole: it differs per role (the count plan inside is cached)
+    """A short to-do list per role, built from records the app already keeps. Each item: a count, what it means,
+    and the page where the work is done. Items with nothing to do are left out."""
+    db = get_db()
+    role = g.user["role"]
+    items = []
+
+    def add(key, count, label, tab, severity="todo", hint=""):
+        if count:
+            items.append({"key": key, "count": count, "label": label, "tab": tab, "severity": severity, "hint": hint})
+
+    one = lambda sql, *a: db.execute(sql, a).fetchone()[0]
+    today = date.today().isoformat()
+    if role in ("admin", "staff"):
+        add("prod_start", one("SELECT COUNT(*) FROM production_orders WHERE status='planned'"), "urdhra prodhimi për të filluar", "production")
+        add("prod_finish", one("SELECT COUNT(*) FROM production_orders WHERE status='started'"), "urdhra prodhimi në punë, për t'u përfunduar", "production")
+        late_po = one("SELECT COUNT(*) FROM purchase_orders WHERE status IN ('ordered','partial') AND expected_date < ?", today)
+        add("po_late", late_po, "porosi blerjeje me vonesë", "purchases", "urgent", "Pritej të kishin ardhur")
+        add("po_open", one("SELECT COUNT(*) FROM purchase_orders WHERE status IN ('ordered','partial')") - late_po,
+            "porosi blerjeje që presin mallin", "purchases")
+        try:
+            plan = stocktake_plan().get_json()
+            add("counts", plan["due"], "artikuj për t'u numëruar sipas planit", "counting")
+        except Exception:
+            pass
+    if role == "admin":
+        add("approvals", one("SELECT COUNT(*) FROM pending_counts WHERE status='pending'"), "numërime që presin miratimin tuaj", "counting", "urgent")
+        add("norms", one("SELECT COUNT(*) FROM norm_versions WHERE status='proposed'") + one("SELECT COUNT(*) FROM price_proposals WHERE status='proposed'"),
+            "norma ose çmime që presin miratimin tuaj", "costing")
+        stock = stock_summary(db)
+        add("out", sum(1 for x in stock if x["min_stock"] > 0 and x["status"] == "out"), "artikuj pa stok", "an-reorder", "urgent")
+        add("low", sum(1 for x in stock if x["min_stock"] > 0 and x["status"] == "low"), "artikuj nën minimum", "an-reorder")
+        try:
+            add("customers", sum(1 for c in ml.customer_rhythm(db) if c["status"] == "late"), "klientë që vonojnë porosinë e zakonshme", "an-ml", "info")
+        except Exception:
+            pass
+        check = json.loads(get_setting(db, "balances_check") or "null")
+        if check and not check["ok"]:
+            add("balances", check["differences"], "diferenca në kontrollin e natës së stokut", "settings", "urgent")
+    if role == "engineer":
+        add("norms_mine", one("SELECT COUNT(*) FROM norm_versions WHERE status='rejected' AND proposed_by=? AND decided_at >= date('now','-14 days')",
+                              g.user["username"]), "norma tuajat të refuzuara, për t'i rishikuar", "costing", "urgent")
+        add("no_norm", one("SELECT COUNT(*) FROM products WHERE active=1 AND norm_id IS NULL AND material_id IS NOT NULL"),
+            "artikuj të prodhuar pa normë të miratuar", "costing")
+    order = {"urgent": 0, "todo": 1, "info": 2}
+    items.sort(key=lambda i: order[i["severity"]])
+    return jsonify(role=role, items=items)
+
+
 # ---------------------------------------------------------------- customers
 @app.get("/api/customers")
 def list_customers():
@@ -2712,7 +3016,16 @@ def trace_lot():
     files = [dict(r) for r in db.execute(
         """SELECT f.id, f.lot, f.filename, f.mime, f.size, f.note, f.uploaded_by, f.created_at, p.sku FROM lot_files f
            LEFT JOIN products p ON p.id=f.product_id WHERE f.lot = ? COLLATE NOCASE ORDER BY f.id""", (lot,))]
-    return jsonify(lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files)
+    # through production: a finished lot was made from these heats; a heat went into these finished lots
+    made_from = [dict(r) for r in db.execute(
+        """SELECT o.number, p.sku, m.lot, ROUND(-SUM(m.qty), 3) AS qty, p.unit FROM movements m JOIN production_orders o ON o.id=m.production_id
+           JOIN products p ON p.id=m.product_id
+           WHERE m.production_id IN (SELECT production_id FROM movements WHERE lot = ? COLLATE NOCASE AND kind='IN' AND production_id IS NOT NULL)
+             AND m.product_id = o.material_id GROUP BY o.id, m.lot""", (lot,))]
+    used_in = [dict(r) for r in db.execute(
+        """SELECT o.number, p.sku, o.lot, o.produced_qty AS qty, p.unit, o.status FROM production_orders o JOIN products p ON p.id=o.product_id
+           WHERE o.id IN (SELECT production_id FROM movements WHERE lot = ? COLLATE NOCASE AND kind='OUT' AND production_id IS NOT NULL)""", (lot,))]
+    return jsonify(lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files, made_from=made_from, used_in=used_in)
 
 
 @app.post("/api/lots/files")

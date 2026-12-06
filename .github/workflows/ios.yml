@@ -1,0 +1,80 @@
+name: iOS app
+
+# Builds the iPhone / iPad app (ios/) on a Mac for the simulator - no Apple account needed - then starts a
+# Vinex Stock server on the runner, opens the app in an iPhone simulator, checks it loaded the web app and
+# keeps screenshots. Installing on real iPhones needs an Apple Developer account: see ios/README.md.
+
+on:
+  pull_request:
+    paths: ["ios/**", "static/**", ".github/workflows/ios.yml"]
+  push:
+    branches: [main, "claude/**"]
+    paths: ["ios/**", "static/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Build and run in the iPhone simulator
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen
+      - name: Build for the simulator
+        run: |
+          cd ios
+          xcodebuild -project VinexStock.xcodeproj -scheme VinexStock -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build | tail -n 40
+          test -d build/Build/Products/Debug-iphonesimulator/VinexStock.app
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Start a Vinex Stock server with demo data
+        run: |
+          pip install -r requirements.txt
+          export VINEX_ADMIN_PASSWORD=ci-check-pass-1 VINEX_STOCK_DB=$RUNNER_TEMP/stock.db
+          python seed_demo.py > /dev/null
+          nohup python -u app.py > $RUNNER_TEMP/server.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/healthz && break; sleep 1; done
+      - name: Run the app in an iPhone simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for r,l in sorted(d.items(), reverse=True) if 'iOS' in r for x in l if x['name'].startswith('iPhone')))")
+          echo "simulator $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" ios/build/Build/Products/Debug-iphonesimulator/VinexStock.app
+          mkdir -p shots
+          # first start: asks for the server address
+          xcrun simctl launch "$udid" com.vinexfasteners.stock
+          sleep 6; xcrun simctl io "$udid" screenshot shots/1-setup.png
+          xcrun simctl terminate "$udid" com.vinexfasteners.stock
+          # with the address: the sign-in page of the web app from the server
+          xcrun simctl launch "$udid" com.vinexfasteners.stock -serverURL http://127.0.0.1:5000
+          for i in $(seq 1 30); do grep -q '"GET / HTTP' $RUNNER_TEMP/server.log && break; sleep 1; done
+          sleep 6; xcrun simctl io "$udid" screenshot shots/2-login.png
+          xcrun simctl spawn "$udid" log show --last 10m --style compact --predicate 'eventMessage CONTAINS "VinexJS"' > pagelog.txt || true
+          echo "--- page log:"; grep VinexJS pagelog.txt | grep -v "log show" | tail -20
+          echo "--- requests from the app:"; grep -E '"GET (/|/static|/api)' $RUNNER_TEMP/server.log | head -20
+          grep -q '"GET / HTTP/1.1" 200' $RUNNER_TEMP/server.log || { echo "the app did not load the web app"; exit 1; }
+          grep -q 'VinexJS loaded: sign-in shown=true' pagelog.txt || { echo "the sign-in page did not appear"; exit 1; }
+          if grep -E 'VinexJS (error|rejection)' pagelog.txt; then echo "the page has script errors"; exit 1; fi
+      - name: Keep screenshots and the simulator app
+        if: always()
+        run: cd ios/build/Build/Products/Debug-iphonesimulator 2>/dev/null && zip -qr $GITHUB_WORKSPACE/shots/VinexStock-simulator.app.zip VinexStock.app || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-simulator
+          path: shots/
+          if-no-files-found: ignore

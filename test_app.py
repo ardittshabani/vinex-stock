@@ -2436,3 +2436,97 @@ class PackTests(unittest.TestCase):
         # deleting the product removes its packs
         self.assertEqual(self.c.delete(f"/api/products/{self.bolt}", json={}).status_code, 200)
         self.assertEqual(self.c.get("/api/lookup?code=13800001000014").status_code, 404)
+
+
+class CountReasonTests(unittest.TestCase):
+    """Why a count differed (damage, wrong item, not booked...), and stock reserved by open customer orders."""
+
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "pack_sizes", "routing_steps", "routings", "work_centers", "lot_status", "inspection_results", "inspections",
+                  "inspection_plans", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "sc_returns", "sc_lines", "subcontract_orders", "complaints", "deliveries", "so_lines", "sales_orders",
+                  "production_orders", "customers", "po_lines", "purchase_orders", "products", "locations", "suppliers"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.execute("DELETE FROM users WHERE username != 'admin'")
+        db.execute("DELETE FROM settings WHERE key IN ('approval_value', 'approval_pct', 'blind_counts')")
+        db.execute("INSERT INTO locations(name) VALUES ('Finished')")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.loc = self.c.get("/api/locations").get_json()[0]["id"]
+        self.pid = self.c.post("/api/products", json={"sku": "BOLT-8", "name": "Bolt M8", "unit": "pcs", "unit_cost": 0.5}).get_json()["id"]
+        self.mv(kind="IN", qty=1000)
+        for u in ("st1", "st2"):
+            self.c.post("/api/users", json={"username": u, "password": u + "-pass-123", "role": "staff"})
+        self.st1, self.st2 = client_as("st1", "st1-pass-123"), client_as("st2", "st2-pass-123")
+
+    def tearDown(self):
+        db = stock.connect()
+        db.execute("DELETE FROM settings WHERE key IN ('approval_value', 'approval_pct')")
+        db.close()
+
+    def mv(self, client=None, **kw):
+        return (client or self.c).post("/api/movements", json={"product_id": self.pid, "location_id": self.loc, **kw})
+
+    def count_row(self, cid):
+        db = stock.connect()
+        r = db.execute("SELECT * FROM counts WHERE id=?", (cid,)).fetchone()
+        db.close()
+        return r
+
+    def test_reasons_on_counts_approvals_and_analytics(self):
+        self.assertIn("damage", [r["code"] for r in self.c.get("/api/stocktake/reasons").get_json()])
+        self.assertEqual(self.mv(kind="ADJUST", counted=990, reason="nope").status_code, 400)
+        r = self.mv(kind="ADJUST", counted=990, reason="damage").get_json()
+        self.assertEqual((r["delta"], r["reason"]), (-10, "damage"))
+        note = self.c.get(f"/api/movements?product_id={self.pid}").get_json()
+        note = note["items"][0]["note"] if isinstance(note, dict) else note[0]["note"]
+        self.assertIn("Arsyeja: Dëmtim", note)
+        self.assertIn("Stocktake: counted 990", note)                     # older reports still read the count from the note
+        r = self.mv(kind="ADJUST", counted=990, reason="loss").get_json()   # matches: nothing to explain
+        self.assertEqual((r["delta"], r["reason"]), (0, ""))
+        self.assertEqual(self.c.post(f"/api/counts/{r['count_id']}/reason", json={"reason": "loss"}).status_code, 400)
+        # a blind count by staff: explained afterwards by the person who counted, not by a colleague
+        r = self.mv(self.st1, kind="ADJUST", counted=985).get_json()
+        self.assertEqual((r["delta"], r["reason"]), (-5, ""))
+        self.assertEqual(self.st2.post(f"/api/counts/{r['count_id']}/reason", json={"reason": "loss"}).status_code, 403)
+        self.assertEqual(self.st1.post(f"/api/counts/{r['count_id']}/reason", json={"reason": "not_booked"}).status_code, 200)
+        self.assertEqual(self.count_row(r["count_id"])["reason"], "not_booked")
+        # a big loss waits for the admin, who confirms the reason when approving
+        self.c.put("/api/admin/settings", json={"approval_value": "10"})
+        r = self.mv(self.st1, kind="ADJUST", counted=900, reason="wrong_item")
+        self.assertEqual(r.status_code, 202)
+        pend = self.c.get("/api/stocktake/pending").get_json()[0]
+        self.assertEqual(pend["reason"], "wrong_item")
+        self.assertEqual(self.c.post(f"/api/stocktake/pending/{pend['id']}/approve", json={"reason": "loss"}).status_code, 200)
+        db = stock.connect()
+        self.assertEqual(db.execute("SELECT reason FROM counts ORDER BY id DESC LIMIT 1").fetchone()[0], "loss")
+        self.assertEqual(db.execute("SELECT reason FROM pending_counts WHERE id=?", (pend["id"],)).fetchone()[0], "loss")
+        db.close()
+        a = self.c.get("/api/analytics/stocktake").get_json()
+        why = {g["reason"]: g for g in a["by_reason"]}
+        self.assertEqual(set(why), {"damage", "not_booked", "loss"})
+        self.assertEqual((why["loss"]["counts"], why["loss"]["loss"]), (1, 42.5))      # 85 pieces x 0.50
+        self.assertEqual(a["unexplained"], 0)
+        self.assertTrue(all("reason" in d for d in a["differences"]))
+
+    def test_stock_reserved_by_open_customer_orders(self):
+        so = {"customer": "Ndërtimi", "confirm": True, "lines": [{"product_id": self.pid, "qty": 600, "unit_price": 0.05}]}
+        self.assertEqual(self.c.post("/api/sales-orders", json={**so, "confirm": False, "client_id": "so-draft-0001"}).status_code, 201)   # a draft reserves nothing
+        s = next(x for x in self.c.get("/api/stock").get_json() if x["id"] == self.pid)
+        self.assertEqual((s["reserved"], s["free"]), (0, 1000))
+        self.assertEqual(self.c.post("/api/sales-orders", json={**so, "client_id": "so-conf-00001"}).status_code, 201)
+        s = next(x for x in self.c.get("/api/stock").get_json() if x["id"] == self.pid)
+        self.assertEqual((s["reserved"], s["free"]), (600, 400))
+        a = self.c.get(f"/api/availability?product_id={self.pid}&location_id={self.loc}").get_json()
+        self.assertEqual((a["qty"], a["reserved"], a["free"]), (1000, 600, 400))
+        self.assertEqual(self.mv(kind="OUT", qty=400).status_code, 201)                  # the free part goes without asking
+        r = self.mv(self.st1, kind="OUT", qty=100)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual((r.get_json()["reserved"], r.get_json()["free"]), (600, 0))
+        self.assertIn("rezervuara", r.get_json()["error"])
+        self.assertEqual(self.mv(self.st1, kind="OUT", qty=100, confirm_reserved=True).status_code, 201)
+        today = {i["key"]: i for i in self.c.get("/api/today").get_json()["items"]}
+        self.assertEqual(today["so_short"]["count"], 1)                                  # 500 left, 600 promised
+        self.assertEqual(self.mv(kind="TRANSFER", qty=10, to_location_id=self.loc).status_code, 400)   # unrelated rules still apply

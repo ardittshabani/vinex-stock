@@ -36,7 +36,7 @@ MIN_PASSWORD, MAX_PASSWORD = 8, 128
 MAX_FAILS, LOCK_SECONDS = 5, 300
 SESSION_DAYS = 7
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
-STAFF_RECEIVE_RE = re.compile(r"^/api/(purchase-orders/\d+/receive|production/\d+/(start|finish)|movements/\d+/undo)$")  # staff: receive, run production, undo own booking
+STAFF_RECEIVE_RE = re.compile(r"^/api/(purchase-orders/\d+/receive|sales-orders/\d+/deliver|production/\d+/(start|finish)|movements/\d+/undo)$")  # staff: receive, run production, undo own booking
 ENGINEER_POST = ("/api/costing/preview", "/api/costing/norms", "/api/costing/prices")  # engineers propose, admins approve
 ON_RAILWAY = any(k.startswith("RAILWAY_") for k in os.environ)
 

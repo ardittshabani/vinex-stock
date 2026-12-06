@@ -1,4 +1,5 @@
 """Run with:  python -m unittest test_app -v   (uses a throwaway database)"""
+import json
 import os
 import tempfile
 import unittest
@@ -28,7 +29,7 @@ def client_as(username, password):
 class StockTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main'),('Packing')")
         db.close()
@@ -397,7 +398,7 @@ class InsightsTests(unittest.TestCase):
         import insights
         self.insights, self.today = insights, date.today()
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         loc = db.execute("SELECT id FROM locations").fetchone()[0]
@@ -479,7 +480,7 @@ class MaterialTests(unittest.TestCase):
     def setUp(self):
         from datetime import date, timedelta
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         db.close()
@@ -546,7 +547,7 @@ class ValueTurnoverTests(unittest.TestCase):
     def setUp(self):
         from datetime import date, timedelta
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         loc = db.execute("SELECT id FROM locations").fetchone()[0]
@@ -582,7 +583,7 @@ class CacheTests(unittest.TestCase):
     def test_saving_a_movement_refreshes_cached_numbers(self):
         c = client_as("admin", ADMIN_PW)
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         loc = db.execute("INSERT INTO locations(name) VALUES ('Main')").lastrowid
         db.close()
@@ -605,7 +606,7 @@ class AnalyticsTests(unittest.TestCase):
         from datetime import date, timedelta
         self.today = date.today()
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         self.loc = db.execute("INSERT INTO locations(name) VALUES ('Main')").lastrowid
         self.loc2 = db.execute("INSERT INTO locations(name) VALUES ('Hall B')").lastrowid
@@ -686,7 +687,7 @@ class AnalyticsTests(unittest.TestCase):
 class UnitTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         self.loc = db.execute("INSERT INTO locations(name) VALUES ('Main')").lastrowid
         db.commit(); db.close()
@@ -709,7 +710,7 @@ class UnitTests(unittest.TestCase):
 class OpeningStockTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.commit(); db.close()
         self.c = client_as("admin", ADMIN_PW)
@@ -734,7 +735,7 @@ class OpeningStockTests(unittest.TestCase):
 class DoubleBookingTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
         db.close()
@@ -788,7 +789,7 @@ class DoubleBookingTests(unittest.TestCase):
 class PurchaseOrderTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("DELETE FROM users WHERE username != 'admin'")
         db.execute("INSERT INTO locations(name) VALUES ('Main')")
@@ -968,7 +969,7 @@ class EnhancementTests(unittest.TestCase):
 
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "production_orders", "customers", "po_lines",
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines",
                   "purchase_orders", "products", "suppliers", "locations", "audit"):
             db.execute(f"DELETE FROM {t}")
         db.execute("DELETE FROM users WHERE username != 'admin'")
@@ -1710,7 +1711,7 @@ class ProductionTests(unittest.TestCase):
     def setUp(self):
         db = stock.connect()
         for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
-                  "movements", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
+                  "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "suppliers", "locations"):
             db.execute(f"DELETE FROM {t}")
         db.execute("DELETE FROM stock_balances")
         db.execute("DELETE FROM users WHERE username != 'admin'")
@@ -1788,6 +1789,141 @@ class ProductionTests(unittest.TestCase):
         self.assertNotIn("low", staff)                                                                # admin matters stay with admins
         self.c.post("/api/users", json={"username": "look9", "password": "look-pass-9", "role": "viewer"})
         self.assertEqual(client_as("look9", "look-pass-9").get("/api/today").get_json()["items"], [])
+
+
+class SalesTests(unittest.TestCase):
+    """Sales orders -> delivery notes (lot by lot) -> export for the accounting software -> marked invoiced."""
+
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders",
+                  "products", "suppliers", "locations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.execute("DELETE FROM users WHERE username != 'admin'")
+        db.execute("INSERT INTO locations(name) VALUES ('Finished')")
+        db.execute("DELETE FROM settings WHERE key IN ('default_vat', 'company_name', 'company_nui')")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.loc = self.c.get("/api/locations").get_json()[0]["id"]
+        self.bolt = self.c.post("/api/products", json={"sku": "BOLT-8", "name": "Bolt M8x40", "unit": "pcs", "kg_per_1000": 20,
+                                                       "prodata_code": "PD-88"}).get_json()["id"]
+        self.nut = self.c.post("/api/products", json={"sku": "NUT-8", "name": "Nut M8", "unit": "pcs"}).get_json()["id"]
+        for lot, qty in (("L-1", 3000), ("L-2", 5000)):
+            self.c.post("/api/movements", json={"kind": "IN", "product_id": self.bolt, "location_id": self.loc, "qty": qty, "lot": lot})
+        self.c.post("/api/movements", json={"kind": "IN", "product_id": self.nut, "location_id": self.loc, "qty": 10000})
+        self.c.post("/api/users", json={"username": "op2", "password": "operator-pw-2", "role": "staff"})
+        self.op = client_as("op2", "operator-pw-2")
+
+    def order(self, **kw):
+        body = {"customer": "Ndërtimi SH.P.K.", "customer_ref": "PO-4411", "confirm": True, "client_id": "so-create-001",
+                "lines": [{"product_id": self.bolt, "qty": 6000, "unit_price": 0.05, "vat_rate": 18, "customer_part": "C-881"},
+                          {"product_id": self.nut, "qty": 2000, "unit_price": 0.01}]}
+        body.update(kw)
+        return self.c.post("/api/sales-orders", json=body)
+
+    def test_order_delivery_note_and_invoice_export(self):
+        r = self.order()
+        self.assertEqual(r.status_code, 201, r.get_json())
+        so = r.get_json()
+        self.assertTrue(so["number"].startswith("SO-"))
+        self.assertEqual(self.order().get_json()["id"], so["id"])                                    # double tap: one order
+        self.assertEqual(self.op.post("/api/sales-orders", json={"customer": "X", "lines": []}).status_code, 403)   # staff do not sell
+        d = self.c.get(f"/api/sales-orders/{so['id']}").get_json()
+        self.assertEqual((d["status"], d["net"], d["vat"], d["total"]), ("confirmed", 320, 57.6, 377.6))   # 300 + 20; 18% default for the nut
+        bolt = d["lines"][0]
+        self.assertEqual([l["lot"] for l in bolt["lots"]], ["L-1", "L-2"])                             # oldest lot first
+        self.assertEqual((bolt["on_hand"], bolt["free"]), (8000, 8000))
+        # a second order for the same bolt sees the first one as reserved
+        other = self.order(client_id="so-create-002", lines=[{"product_id": self.bolt, "qty": 1000}]).get_json()
+        self.assertEqual(self.c.get(f"/api/sales-orders/{other['id']}").get_json()["lines"][0]["free"], 2000)
+        # the warehouse delivers part of it: bolts from two lots, no nuts yet
+        picks = [{"line_id": bolt["id"], "location_id": self.loc, "lot": "L-1", "qty": 3000},
+                 {"line_id": bolt["id"], "location_id": self.loc, "lot": "L-2", "qty": 1000}]
+        r = self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": picks, "vehicle": "01-123-AB", "client_id": "dlv-000001"})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        dn = r.get_json()
+        self.assertEqual((dn["status"], dn["number"][:3]), ("partial", "DN-"))
+        self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": picks, "client_id": "dlv-000001"})   # double tap: once
+        self.assertEqual(self.c.get("/api/stock").get_json()[0]["total"], 4000)
+        note = self.c.get(f"/api/deliveries/{dn['id']}").get_json()
+        self.assertEqual(len(note["lines"]), 1)
+        line = note["lines"][0]
+        self.assertEqual((line["qty"], line["customer_part"], [(x["lot"], x["qty"]) for x in line["lots"]]), (4000, "C-881", [("L-1", 3000), ("L-2", 1000)]))
+        self.assertEqual((note["net"], note["vat"], note["weight_kg"], note["customer"]), (200, 36, 80, "Ndërtimi SH.P.K."))
+        # more than the lot holds is refused, and nothing is booked
+        r = self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": [{"line_id": bolt["id"], "location_id": self.loc, "lot": "L-1", "qty": 1}]})
+        self.assertEqual(r.status_code, 400)
+        # the rest
+        nut = d["lines"][1]
+        r = self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": [
+            {"line_id": bolt["id"], "location_id": self.loc, "lot": "L-2", "qty": 2000},
+            {"line_id": nut["id"], "location_id": self.loc, "lot": "", "qty": 2000}]})
+        self.assertEqual(r.get_json()["status"], "delivered")
+        # export for the accounting software, then mark as invoiced
+        pending = self.c.get("/api/deliveries?pending=1").get_json()
+        self.assertEqual(len(pending), 2)
+        csv_text = self.c.get("/api/export/deliveries.csv?pending=1").get_data(as_text=True)
+        self.assertIn("PD-88", csv_text)
+        self.assertIn("PO-4411", csv_text)
+        self.assertEqual(len(csv_text.strip().splitlines()), 1 + 3)                                  # header + bolt + bolt + nut
+        self.assertEqual(self.op.post("/api/deliveries/invoiced", json={"ids": [x["id"] for x in pending]}).status_code, 403)
+        r = self.c.post("/api/deliveries/invoiced", json={"ids": [x["id"] for x in pending], "invoice_ref": "F-2026-100"})
+        self.assertEqual(r.get_json()["marked"], 2)
+        self.assertEqual(self.c.get("/api/deliveries?pending=1").get_json(), [])
+        # traceability: the lot shows the customer
+        t = self.c.get("/api/trace?lot=L-1").get_json()
+        self.assertIn("Ndërtimi SH.P.K.", json.dumps(t, ensure_ascii=False))
+        db = stock.connect()
+        self.assertEqual(stock.check_balances(db), [])
+        db.close()
+
+    def test_rules_and_reversal(self):
+        so = self.order(confirm=False).get_json()
+        d = self.c.get(f"/api/sales-orders/{so['id']}").get_json()
+        pick = [{"line_id": d["lines"][0]["id"], "location_id": self.loc, "lot": "L-1", "qty": 100}]
+        self.assertEqual(self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": pick}).status_code, 400)   # draft
+        self.assertEqual(self.c.post(f"/api/sales-orders/{so['id']}/status", json={"status": "confirmed"}).status_code, 200)
+        bad = self.c.post("/api/sales-orders", json={"customer": "A", "lines": [{"product_id": self.bolt, "qty": 1, "vat_rate": 20}]})
+        self.assertEqual(bad.status_code, 400)                                                         # Kosovo: 0, 8 or 18 %
+        self.assertEqual(self.c.post("/api/sales-orders", json={"customer": "", "lines": [{"product_id": self.bolt, "qty": 1}]}).status_code, 400)
+        r = self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": pick})
+        self.assertEqual(r.get_json()["status"], "partial")
+        self.assertEqual(self.c.put(f"/api/sales-orders/{so['id']}", json={"lines": [{"product_id": self.nut, "qty": 1}]}).status_code, 400)
+        self.assertEqual(self.c.post(f"/api/sales-orders/{so['id']}/status", json={"status": "cancelled"}).status_code, 400)
+        mid = self.c.get(f"/api/deliveries/{r.get_json()['id']}").get_json()
+        out = [m for m in self.c.get("/api/movements?limit=50").get_json() if m["delivery_id"] == r.get_json()["id"]][0]
+        self.assertEqual(self.c.post(f"/api/movements/{out['id']}/reverse", json={"reason": "wrong lot"}).status_code, 201)
+        self.assertEqual(self.c.get(f"/api/sales-orders/{so['id']}").get_json()["status"], "confirmed")   # open again
+        self.assertEqual(self.c.get("/api/deliveries?pending=1").get_json(), [])                   # a fully reversed note is not invoiced
+        self.assertEqual(mid["net"], 5)
+        self.assertEqual(self.c.post(f"/api/sales-orders/{so['id']}/status", json={"status": "closed"}).status_code, 400)
+
+    def test_customer_details_and_company_settings(self):
+        so = self.order().get_json()
+        cid = self.c.get(f"/api/sales-orders/{so['id']}").get_json()["customer_id"]
+        r = self.c.put(f"/api/customers/{cid}", json={"name": "Ndërtimi SH.P.K.", "nui": "810000001", "address": "Prishtinë"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.get(f"/api/sales-orders/{so['id']}").get_json()["nui"], "810000001")
+        self.assertEqual(self.c.put("/api/admin/settings", json={"company_name": "Vinex Fasteners SH.P.K.", "company_nui": "811111111",
+                                                                 "default_vat": 8}).status_code, 200)
+        self.assertEqual(self.c.put("/api/admin/settings", json={"default_vat": 20}).status_code, 400)
+        prices = self.c.get("/api/sales-prices").get_json()
+        self.assertEqual(prices["default_vat"], 8)
+        d = self.c.get(f"/api/sales-orders/{so['id']}").get_json()
+        r = self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": [{"line_id": d["lines"][1]["id"], "location_id": self.loc, "qty": 10}]})
+        note = self.c.get(f"/api/deliveries/{r.get_json()['id']}").get_json()
+        self.assertEqual((note["company"]["company_name"], note["nui"]), ("Vinex Fasteners SH.P.K.", "810000001"))
+
+    def test_today_list_shows_orders_to_deliver_and_notes_to_invoice(self):
+        so = self.order(due_date="2020-01-01").get_json()
+        keys = {i["key"]: i["count"] for i in self.op.get("/api/today").get_json()["items"]}
+        self.assertEqual(keys.get("so_late"), 1)
+        d = self.c.get(f"/api/sales-orders/{so['id']}").get_json()
+        self.op.post(f"/api/sales-orders/{so['id']}/deliver", json={"picks": [{"line_id": d["lines"][0]["id"], "location_id": self.loc, "lot": "L-1", "qty": 5}]})
+        keys = {i["key"]: i["count"] for i in self.c.get("/api/today").get_json()["items"]}
+        self.assertEqual(keys.get("to_invoice"), 1)
 
 
 class ScriptTests(unittest.TestCase):

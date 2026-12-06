@@ -596,6 +596,34 @@ def m008_production_orders(db):
 
 
 # (number, what it does, function, runs inside a transaction). Append only; never renumber a released migration.
+def m009_sales(db):
+    """Sales orders, their lines, delivery notes (fletëdërgesa), and the customer details a delivery note needs."""
+    for col in ("nui", "vat_no", "address", "phone", "email"):
+        if not migrations.has_column(db, "customers", col):
+            db.execute(f"ALTER TABLE customers ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    db.execute("""CREATE TABLE IF NOT EXISTS sales_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE,
+        customer_id INTEGER NOT NULL REFERENCES customers(id), customer_ref TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','confirmed','partial','delivered','closed','cancelled')),
+        order_date TEXT, due_date TEXT, note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS so_lines(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        so_id INTEGER NOT NULL REFERENCES sales_orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
+        qty REAL NOT NULL, unit_price REAL, vat_rate REAL NOT NULL DEFAULT 18, customer_part TEXT NOT NULL DEFAULT '')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE,
+        so_id INTEGER REFERENCES sales_orders(id), customer_id INTEGER NOT NULL REFERENCES customers(id),
+        vehicle TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        invoiced_at TEXT, invoiced_by TEXT, invoice_ref TEXT NOT NULL DEFAULT '')""")
+    for col, ref in (("so_line_id", "so_lines"), ("delivery_id", "deliveries")):
+        if not migrations.has_column(db, "movements", col):
+            db.execute(f"ALTER TABLE movements ADD COLUMN {col} INTEGER REFERENCES {ref}(id)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_so_status ON sales_orders(status)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_so_lines ON so_lines(so_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_mov_so_line ON movements(so_line_id) WHERE so_line_id IS NOT NULL")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_mov_delivery ON movements(delivery_id) WHERE delivery_id IS NOT NULL")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_deliveries_open ON deliveries(invoiced_at)")
+
+
 MIGRATIONS = [
     (1, "base schema", m001_base_schema, True),
     (2, "engineer role", m002_engineer_role, False),
@@ -605,6 +633,7 @@ MIGRATIONS = [
     (6, "cost history", m006_cost_history, True),
     (7, "running stock totals", m007_stock_balances, True),
     (8, "production orders", m008_production_orders, True),
+    (9, "sales orders and delivery notes", m009_sales, True),
 ]
 
 
@@ -718,7 +747,15 @@ SETTING_DEFAULTS = {
     "cost_tolerance_pct": "10", # flag products whose real cost is this far from the standard cost
     "default_margin_pct": "25", # margin (% of the selling price) suggested for new price lists
     "ml_forecast": "1",         # reorder advice uses the learned forecast where a product has enough history
+    "default_vat": "18",        # VAT % on new sales lines (Kosovo: 18 standard, 8 reduced, 0)
+    "company_name": "Vinex Fasteners",  # printed on delivery notes and orders
+    "company_nui": "",          # business number (NUI)
+    "company_vat_no": "",       # VAT number
+    "company_address": "",
+    "company_phone": "",
 }
+TEXT_SETTINGS = ("company_name", "company_nui", "company_vat_no", "company_address", "company_phone")
+VAT_RATES = (0, 8, 18)          # Kosovo
 
 
 def get_setting(db, key):
@@ -845,12 +882,13 @@ def available(db, product_id, location_id, lot=""):
 
 
 def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None,
-                    unit_cost=None, customer=None, po_line_id=None, production_id=None):
+                    unit_cost=None, customer=None, po_line_id=None, production_id=None, so_line_id=None, delivery_id=None):
     cur = db.execute(
         """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id,
-                                 unit_cost, customer_id, po_line_id, production_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id, unit_cost, customer, po_line_id, production_id),
+                                 unit_cost, customer_id, po_line_id, production_id, so_line_id, delivery_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id, unit_cost, customer, po_line_id,
+         production_id, so_line_id, delivery_id),
     )
     if has_request_context():                  # remembered for "Zhbëj" (undo); scripts such as seed_demo run without a request
         g.booked = getattr(g, "booked", []) + [cur.lastrowid]
@@ -1305,7 +1343,7 @@ def dashboard():
 MOVEMENT_SELECT = """SELECT m.id, m.created_at, m.kind, m.qty, m.lot, m.reference, m.note, m.operator,
        m.transfer_id, m.prodata_synced, m.product_id, m.reversal_of,
        EXISTS(SELECT 1 FROM movements r WHERE r.reversal_of = m.id) AS reversed,
-       m.unit_cost, m.customer_id, c.name AS customer, m.po_line_id, m.production_id,
+       m.unit_cost, m.customer_id, c.name AS customer, m.po_line_id, m.production_id, m.so_line_id, m.delivery_id,
        p.sku, p.name AS product, p.unit, p.prodata_code, l.name AS location
        FROM movements m JOIN products p ON p.id=m.product_id JOIN locations l ON l.id=m.location_id
        LEFT JOIN customers c ON c.id=m.customer_id"""
@@ -1489,10 +1527,10 @@ def book_reversal(db, mid, reason):
             note = f"Reversal of #{r['id']}" + (f": {reason}" if reason else "")
             cur = db.execute(
                 """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, reversal_of, po_line_id,
-                                         unit_cost, customer_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                         unit_cost, customer_id, so_line_id, delivery_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (r["product_id"], r["location_id"], REVERSE_KIND[r["kind"]], -r["qty"], r["lot"], r["reference"], note,
-                 g.user["username"], r["id"], r["po_line_id"], r["unit_cost"], r["customer_id"]),
+                 g.user["username"], r["id"], r["po_line_id"], r["unit_cost"], r["customer_id"], r["so_line_id"], r["delivery_id"]),
             )
             new_ids.append(cur.lastrowid)
         for r in legs:  # taking stock back out must not push the location or the lot below zero
@@ -1503,6 +1541,8 @@ def book_reversal(db, mid, reason):
         db.executemany("DELETE FROM counts WHERE movement_id = ?", [(r["id"],) for r in legs])
         if m["po_line_id"]:                    # a reversed goods receipt is open again on its purchase order
             refresh_po_status(db, db.execute("SELECT po_id FROM po_lines WHERE id=?", (m["po_line_id"],)).fetchone()["po_id"])
+        if m["so_line_id"]:                    # a reversed delivery is open again on its sales order
+            refresh_so_status(db, db.execute("SELECT so_id FROM so_lines WHERE id=?", (m["so_line_id"],)).fetchone()["so_id"])
         return new_ids
 
 
@@ -2168,6 +2208,425 @@ def receive_purchase_order(po_id):
         db.execute("ROLLBACK")
         raise
     return resp
+
+
+# ---------------------------------------------------------------- sales orders and delivery notes (fletëdërgesa)
+# An admin takes the customer's order; staff deliver it from stock (lot by lot, oldest first), which books the issues
+# and makes a numbered delivery note. Invoicing, VAT books and fiscalization stay in the accounting software (Pro-Data):
+# delivered but not yet invoiced notes are exported for it and then marked as invoiced.
+SO_OPEN = ("confirmed", "partial")
+LINE_DELIVERED = "(SELECT COALESCE(-SUM(m.qty), 0) FROM movements m WHERE m.so_line_id=sl.id)"
+
+
+def next_number(db, table, prefix):
+    year = date.today().year
+    last = db.execute(f"SELECT number FROM {table} WHERE number LIKE ? ORDER BY id DESC LIMIT 1", (f"{prefix}-{year}-%",)).fetchone()
+    return f"{prefix}-{year}-{(int(last['number'].rsplit('-', 1)[1]) + 1) if last else 1:04d}"
+
+
+def approved_prices(db):
+    return {r["product_id"]: r["price"] for r in db.execute("SELECT product_id, price FROM price_proposals WHERE status='approved'")}
+
+
+def reserved_by_orders(db, exclude_so=None):
+    """Per product: what open sales orders still have to deliver (reserved stock)."""
+    return {r[0]: r[1] for r in db.execute(
+        f"""SELECT sl.product_id, SUM(MAX(sl.qty - {LINE_DELIVERED}, 0)) FROM so_lines sl
+            JOIN sales_orders so ON so.id=sl.so_id AND so.status IN ('confirmed','partial')
+            WHERE so.id != ? GROUP BY sl.product_id""", (exclude_so or 0,))}
+
+
+def refresh_so_status(db, so_id):
+    so = db.execute("SELECT status FROM sales_orders WHERE id=?", (so_id,)).fetchone()
+    if not so or so["status"] not in ("confirmed", "partial", "delivered"):
+        return
+    lines = db.execute(f"SELECT sl.qty, {LINE_DELIVERED} AS dlv FROM so_lines sl WHERE sl.so_id=?", (so_id,)).fetchall()
+    if lines and all(l["dlv"] >= l["qty"] - 1e-9 for l in lines):
+        status = "delivered"
+    elif any(l["dlv"] > 1e-9 for l in lines):
+        status = "partial"
+    else:
+        status = "confirmed"
+    db.execute("UPDATE sales_orders SET status=? WHERE id=?", (status, so_id))
+
+
+def so_customer(db, d):
+    if d.get("customer_id"):
+        c = db.execute("SELECT id, active FROM customers WHERE id=?", (d.get("customer_id"),)).fetchone()
+        if not c:
+            raise ApiError("Klienti nuk u gjet")
+        return c["id"]
+    cid = customer_id(db, text(d, "customer"))
+    if not cid:
+        raise ApiError("Zgjidhni ose shkruani klientin")
+    return cid
+
+
+def so_lines_payload(db, d):
+    lines = d.get("lines")
+    if not isinstance(lines, list) or not lines:
+        raise ApiError("Shtoni së paku një artikull në porosi")
+    prices, default_vat = approved_prices(db), float(get_setting(db, "default_vat") or 18)
+    out = []
+    for i, l in enumerate(lines, start=1):
+        if not isinstance(l, dict):
+            raise ApiError(f"Rreshti {i} është i pavlefshëm")
+        p = require_product(db, l.get("product_id"))
+        qty = num(l.get("qty"), f"Sasia ({p['sku']})", 0.001)
+        check_whole(db, p["id"], qty, f"Sasia ({p['sku']})")
+        price = num(l.get("unit_price"), f"Çmimi ({p['sku']})", 0, required=False, places=8)
+        if price is None:
+            price = prices.get(p["id"])
+        vat = num(l.get("vat_rate"), f"TVSH ({p['sku']})", 0, required=False, places=2)
+        vat = default_vat if vat is None else vat
+        if vat not in VAT_RATES:
+            raise ApiError(f"TVSH ({p['sku']}) duhet të jetë 0, 8 ose 18%")
+        out.append((p["id"], qty, price, vat, text(l, "customer_part")[:60]))
+    return out
+
+
+def so_dates(d):
+    due = text(d, "due_date")
+    if due:
+        try:
+            date.fromisoformat(due)
+        except ValueError:
+            raise ApiError("Data e dorëzimit duhet të jetë si 2026-01-31")
+    return due or None
+
+
+def money_lines(qty, price, vat):
+    net = round(qty * (price or 0), 2)
+    tax = round(net * vat / 100, 2)
+    return net, tax
+
+
+def so_dict(db, so_id):
+    so = db.execute("""SELECT so.*, c.name AS customer, c.nui, c.vat_no, c.address FROM sales_orders so
+                       JOIN customers c ON c.id=so.customer_id WHERE so.id=?""", (so_id,)).fetchone()
+    if not so:
+        raise ApiError("Porosia nuk u gjet", 404)
+    reserved = reserved_by_orders(db, exclude_so=so_id)
+    lines = [dict(r) for r in db.execute(
+        f"""SELECT sl.id, sl.product_id, sl.qty, sl.unit_price, sl.vat_rate, sl.customer_part, p.sku, p.name, p.unit, p.kg_per_1000,
+                   ROUND({LINE_DELIVERED}, 3) AS delivered
+            FROM so_lines sl JOIN products p ON p.id=sl.product_id WHERE sl.so_id=? ORDER BY sl.id""", (so_id,))]
+    open_ = so["status"] in SO_OPEN
+    net = tax = 0
+    for l in lines:
+        l["remaining"] = round(max(l["qty"] - l["delivered"], 0), 3)
+        l["on_hand"] = round(product_on_hand(db, l["product_id"]), 3)
+        l["reserved_other"] = round(reserved.get(l["product_id"], 0), 3)
+        l["free"] = round(l["on_hand"] - l["reserved_other"], 3)
+        n, t = money_lines(l["qty"], l["unit_price"], l["vat_rate"])
+        l["net"], l["vat"] = n, t
+        net, tax = net + n, tax + t
+        if open_:                              # where to pick from: oldest lot first
+            l["lots"] = [dict(r) for r in db.execute(
+                """SELECT b.location_id, lo.name AS location, b.lot, ROUND(b.qty, 3) AS qty,
+                          (SELECT MIN(created_at) FROM movements m WHERE m.product_id=b.product_id AND m.location_id=b.location_id
+                                                                   AND m.lot=b.lot AND m.qty > 0) AS first_in,
+                          (SELECT COUNT(*) FROM lot_files f WHERE f.lot = b.lot AND b.lot != '') AS certificates
+                   FROM stock_balances b JOIN locations lo ON lo.id=b.location_id
+                   WHERE b.product_id=? AND b.qty > 0.0005 ORDER BY first_in, b.lot""", (l["product_id"],))]
+    deliveries = [dict(r) for r in db.execute(
+        """SELECT d.id, d.number, d.created_at, d.created_by, d.invoiced_at, d.invoice_ref,
+                  (SELECT COUNT(*) FROM movements m WHERE m.delivery_id=d.id AND m.reversal_of IS NULL) AS lines
+           FROM deliveries d WHERE d.so_id=? ORDER BY d.id""", (so_id,))]
+    return {**dict(so), "lines": lines, "deliveries": deliveries,
+            "net": round(net, 2), "vat": round(tax, 2), "total": round(net + tax, 2),
+            "late": bool(open_ and so["due_date"] and so["due_date"] < date.today().isoformat())}
+
+
+@app.get("/api/sales-orders")
+def list_sales_orders():
+    db = get_db()
+    status = request.args.get("status", "").strip()
+    where = "WHERE so.status IN ('draft','confirmed','partial')" if status == "open" else ("WHERE so.status=?" if status else "")
+    rows = db.execute(
+        f"""SELECT so.*, c.name AS customer, COUNT(sl.id) AS lines,
+              ROUND(SUM(sl.qty * COALESCE(sl.unit_price, 0)), 2) AS net,
+              SUM(sl.qty) AS qty_total, SUM(MIN({LINE_DELIVERED}, sl.qty)) AS qty_delivered
+            FROM sales_orders so JOIN customers c ON c.id=so.customer_id LEFT JOIN so_lines sl ON sl.so_id=so.id
+            {where} GROUP BY so.id ORDER BY so.id DESC LIMIT 500""", (status,) if status and status != "open" else ()).fetchall()
+    today = date.today().isoformat()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["delivered_pct"] = round(100 * (r["qty_delivered"] or 0) / r["qty_total"]) if r["qty_total"] else 0
+        d["late"] = bool(r["status"] in SO_OPEN and r["due_date"] and r["due_date"] < today)
+        out.append(d)
+    return jsonify(out)
+
+
+@app.get("/api/sales-orders/<int:so_id>")
+def get_sales_order(so_id):
+    return jsonify(so_dict(get_db(), so_id))
+
+
+@app.get("/api/sales-prices")
+def sales_prices():
+    """Approved selling price per product (per unit) and the default VAT, to prefill order lines."""
+    db = get_db()
+    return jsonify(prices=approved_prices(db), default_vat=float(get_setting(db, "default_vat") or 18), vat_rates=VAT_RATES)
+
+
+@app.post("/api/sales-orders")
+def create_sales_order():
+    """Admin only. Body: customer_id or customer (name, new ones are added), customer_ref (their order number),
+    lines [{product_id, qty, unit_price, vat_rate, customer_part}], due_date, note, confirm (true = confirmed), client_id."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        cust = so_customer(db, d)
+        lines = so_lines_payload(db, d)
+        number = next_number(db, "sales_orders", "SO")
+        confirm = d.get("confirm") is True
+        cur = db.execute("""INSERT INTO sales_orders(number, customer_id, customer_ref, status, order_date, due_date, note, created_by)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                         (number, cust, text(d, "customer_ref")[:60], "confirmed" if confirm else "draft", date.today().isoformat(),
+                          so_dates(d), text(d, "note"), g.user["username"]))
+        db.executemany("INSERT INTO so_lines(so_id, product_id, qty, unit_price, vat_rate, customer_part) VALUES (?,?,?,?,?,?)",
+                       [(cur.lastrowid, *l) for l in lines])
+        audit(db, "sales_order", cur.lastrowid, "create", number, customer_id=cust, lines=len(lines), confirmed=confirm)
+        resp = remember(db, key, 201, {"id": cur.lastrowid, "number": number})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+@app.put("/api/sales-orders/<int:so_id>")
+def update_sales_order(so_id):
+    """Admin only. Change customer, lines, dates and note while nothing has been delivered."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        so = db.execute("SELECT * FROM sales_orders WHERE id=?", (so_id,)).fetchone()
+        if not so:
+            raise ApiError("Porosia nuk u gjet", 404)
+        if so["status"] not in ("draft", "confirmed"):
+            raise ApiError("Kjo porosi nuk mund të ndryshohet më")
+        if db.execute("SELECT 1 FROM movements m JOIN so_lines sl ON sl.id=m.so_line_id WHERE sl.so_id=? LIMIT 1", (so_id,)).fetchone():
+            raise ApiError("Nga kjo porosi është dërguar mall - nuk mund të ndryshohet më")
+        cust = so_customer(db, d) if (d.get("customer_id") or d.get("customer")) else so["customer_id"]
+        lines = so_lines_payload(db, d)
+        db.execute("UPDATE sales_orders SET customer_id=?, customer_ref=?, due_date=?, note=? WHERE id=?",
+                   (cust, text(d, "customer_ref")[:60], so_dates(d), text(d, "note"), so_id))
+        db.execute("DELETE FROM so_lines WHERE so_id=?", (so_id,))
+        db.executemany("INSERT INTO so_lines(so_id, product_id, qty, unit_price, vat_rate, customer_part) VALUES (?,?,?,?,?,?)",
+                       [(so_id, *l) for l in lines])
+        audit(db, "sales_order", so_id, "update", so["number"], lines=len(lines))
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True)
+
+
+@app.post("/api/sales-orders/<int:so_id>/status")
+def set_sales_order_status(so_id):
+    """Admin only. confirmed (from a draft), closed (stop delivering the rest), cancelled (nothing delivered)."""
+    db = get_db()
+    new = text(request.get_json(force=True) or {}, "status")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        so = db.execute("SELECT status, number FROM sales_orders WHERE id=?", (so_id,)).fetchone()
+        if not so:
+            raise ApiError("Porosia nuk u gjet", 404)
+        cur = so["status"]
+        delivered = db.execute("SELECT 1 FROM movements m JOIN so_lines sl ON sl.id=m.so_line_id WHERE sl.so_id=? LIMIT 1", (so_id,)).fetchone()
+        if new == "confirmed" and cur == "draft":
+            db.execute("UPDATE sales_orders SET status='confirmed' WHERE id=?", (so_id,))
+        elif new == "closed" and cur == "partial":
+            db.execute("UPDATE sales_orders SET status='closed' WHERE id=?", (so_id,))
+        elif new == "cancelled" and cur in ("draft", "confirmed") and not delivered:
+            db.execute("UPDATE sales_orders SET status='cancelled' WHERE id=?", (so_id,))
+        else:
+            raise ApiError("Ky ndryshim i statusit nuk lejohet për këtë porosi")
+        audit(db, "sales_order", so_id, "status", so["number"], status=[cur, new])
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True)
+
+
+@app.post("/api/sales-orders/<int:so_id>/deliver")
+def deliver_sales_order(so_id):
+    """Staff and admin. Takes the goods out of stock and makes a delivery note.
+    Body: picks [{line_id, location_id, lot, qty}] (a line can be picked from several lots), vehicle, note, client_id."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        so = db.execute("SELECT * FROM sales_orders WHERE id=?", (so_id,)).fetchone()
+        if not so:
+            raise ApiError("Porosia nuk u gjet", 404)
+        if so["status"] not in SO_OPEN:
+            raise ApiError("Mund të dërgohet mall vetëm nga porosi të konfirmuara që nuk janë mbyllur")
+        own = {r["id"]: r for r in db.execute("SELECT * FROM so_lines WHERE so_id=?", (so_id,))}
+        picks = []
+        for pk in d.get("picks") if isinstance(d.get("picks"), list) else []:
+            if not isinstance(pk, dict) or pk.get("qty") in (None, "", 0, "0"):
+                continue
+            try:
+                line = own.get(int(pk.get("line_id")))
+            except (TypeError, ValueError):
+                line = None
+            if not line:
+                raise ApiError("Rreshti nuk i përket kësaj porosie")
+            p = require_product(db, line["product_id"])
+            qty = num(pk.get("qty"), f"Sasia ({p['sku']})", 0)
+            if qty == 0:
+                continue
+            check_whole(db, p["id"], qty, f"Sasia ({p['sku']})")
+            lid = pk.get("location_id")
+            loc = require_location(db, lid)
+            picks.append((line, p, lid, loc, text(pk, "lot"), qty))
+        if not picks:
+            raise ApiError("Shkruani sasinë që dërgohet për së paku një artikull")
+        need = {}
+        for line, p, lid, loc, lot, qty in picks:   # several picks from the same lot are checked together
+            need[(p["id"], lid, lot)] = need.get((p["id"], lid, lot), 0) + qty
+        for (pid, lid, lot), qty in need.items():
+            have = available(db, pid, lid, lot)
+            if qty > have + 1e-9:
+                p = db.execute("SELECT sku, unit FROM products WHERE id=?", (pid,)).fetchone()
+                where = db.execute("SELECT name FROM locations WHERE id=?", (lid,)).fetchone()["name"]
+                raise ApiError(f"{p['sku']}: në {where}{' (loti ' + lot + ')' if lot else ''} ka vetëm {have:g} - nuk mund të dalin {qty:g}")
+        number = next_number(db, "deliveries", "DN")
+        cur = db.execute("INSERT INTO deliveries(number, so_id, customer_id, vehicle, note, created_by) VALUES (?,?,?,?,?,?)",
+                         (number, so_id, so["customer_id"], text(d, "vehicle")[:60], text(d, "note"), g.user["username"]))
+        did = cur.lastrowid
+        reference = f"{number} / {so['number']}" + (f" / {so['customer_ref']}" if so["customer_ref"] else "")
+        for line, p, lid, loc, lot, qty in picks:
+            insert_movement(db, p["id"], lid, "OUT", -qty, lot, reference, text(d, "note"), g.user["username"],
+                            customer=so["customer_id"], so_line_id=line["id"], delivery_id=did)
+        refresh_so_status(db, so_id)
+        status = db.execute("SELECT status FROM sales_orders WHERE id=?", (so_id,)).fetchone()["status"]
+        audit(db, "delivery", did, "create", number, sales_order=so["number"], lines=len(picks))
+        resp = remember(db, key, 201, {"id": did, "number": number, "status": status})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+def delivery_dict(db, did):
+    dn = db.execute("""SELECT d.*, so.number AS so_number, so.customer_ref, c.name AS customer, c.nui, c.vat_no, c.address, c.phone
+                       FROM deliveries d JOIN customers c ON c.id=d.customer_id LEFT JOIN sales_orders so ON so.id=d.so_id
+                       WHERE d.id=?""", (did,)).fetchone()
+    if not dn:
+        raise ApiError("Fletëdërgesa nuk u gjet", 404)
+    rows = db.execute(
+        """SELECT m.so_line_id, m.product_id, m.lot, -SUM(m.qty) AS qty, p.sku, p.name, p.unit, p.kg_per_1000, p.prodata_code,
+                  sl.unit_price, sl.vat_rate, sl.customer_part,
+                  (SELECT COUNT(*) FROM lot_files f WHERE f.lot = m.lot AND m.lot != '') AS certificates
+           FROM movements m JOIN products p ON p.id=m.product_id LEFT JOIN so_lines sl ON sl.id=m.so_line_id
+           WHERE m.delivery_id=? GROUP BY m.so_line_id, m.product_id, m.lot HAVING ABS(SUM(m.qty)) > 0.0005
+           ORDER BY MIN(m.id)""", (did,)).fetchall()
+    lines, by_line = [], {}
+    for r in rows:                             # one line per order line, with its lots
+        k = (r["so_line_id"], r["product_id"])
+        if k not in by_line:
+            by_line[k] = {**{f: r[f] for f in ("product_id", "sku", "name", "unit", "kg_per_1000", "prodata_code", "unit_price",
+                                                 "vat_rate", "customer_part")}, "qty": 0, "lots": []}
+            lines.append(by_line[k])
+        by_line[k]["qty"] = round(by_line[k]["qty"] + r["qty"], 3)
+        by_line[k]["lots"].append({"lot": r["lot"], "qty": round(r["qty"], 3), "certificates": r["certificates"]})
+    net = tax = kg = 0
+    for l in lines:
+        l["vat_rate"] = l["vat_rate"] if l["vat_rate"] is not None else 18
+        l["net"], l["vat"] = money_lines(l["qty"], l["unit_price"], l["vat_rate"])
+        net, tax = net + l["net"], tax + l["vat"]
+        if l["unit"] == "kg":
+            kg += l["qty"]
+        elif l["kg_per_1000"]:
+            kg += l["qty"] * l["kg_per_1000"] / 1000
+    company = {k: get_setting(db, k) for k in TEXT_SETTINGS}
+    return {**dict(dn), "lines": lines, "net": round(net, 2), "vat": round(tax, 2), "total": round(net + tax, 2),
+            "weight_kg": round(kg, 1), "company": company}
+
+
+@app.get("/api/deliveries")
+def list_deliveries():
+    db = get_db()
+    pending = request.args.get("pending") == "1"
+    rows = db.execute(
+        f"""SELECT d.id, d.number, d.created_at, d.created_by, d.invoiced_at, d.invoice_ref, so.number AS so_number, so.id AS so_id,
+                   c.name AS customer,
+                   (SELECT ROUND(SUM(-m.qty * COALESCE(sl.unit_price, 0)), 2) FROM movements m LEFT JOIN so_lines sl ON sl.id=m.so_line_id
+                    WHERE m.delivery_id=d.id) AS net,
+                   (SELECT COUNT(DISTINCT m.product_id) FROM movements m WHERE m.delivery_id=d.id) AS products,
+                   (SELECT ABS(SUM(m.qty)) < 0.0005 FROM movements m WHERE m.delivery_id=d.id) AS reversed
+            FROM deliveries d JOIN customers c ON c.id=d.customer_id LEFT JOIN sales_orders so ON so.id=d.so_id
+            {"WHERE d.invoiced_at IS NULL" if pending else ""} ORDER BY d.id DESC LIMIT 500""").fetchall()
+    out = [dict(r) for r in rows]
+    if pending:
+        out = [r for r in out if not r["reversed"]]
+    return jsonify(out)
+
+
+@app.get("/api/deliveries/<int:did>")
+def get_delivery(did):
+    return jsonify(delivery_dict(get_db(), did))
+
+
+@app.post("/api/deliveries/invoiced")
+def mark_deliveries_invoiced():
+    """Admin only. The accounting software has invoiced these delivery notes. Body: ids [..], invoice_ref (optional)."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    ids = [int(i) for i in d.get("ids", []) if str(i).isdigit()] if isinstance(d.get("ids"), list) else []
+    if not ids:
+        raise ApiError("Zgjidhni fletëdërgesat")
+    ref = text(d, "invoice_ref")[:60]
+    marks = ",".join("?" * len(ids))
+    cur = db.execute(f"""UPDATE deliveries SET invoiced_at=datetime('now','localtime'), invoiced_by=?, invoice_ref=?
+                         WHERE id IN ({marks}) AND invoiced_at IS NULL""", (g.user["username"], ref, *ids))
+    audit(db, "delivery", None, "invoiced", ref, ids=ids, count=cur.rowcount)
+    return jsonify(ok=True, marked=cur.rowcount)
+
+
+def clean_num(v):
+    """2000.0 -> 2000, so the file reads naturally in Excel and imports cleanly."""
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+@app.get("/api/export/deliveries.csv")
+def export_deliveries():
+    """Delivery lines for the accounting software (Pro-Data): one row per delivered product, with price and VAT.
+    ?pending=1: only notes not yet marked as invoiced."""
+    db = get_db()
+    pending = request.args.get("pending") == "1"
+    ids = [r[0] for r in db.execute(f"SELECT id FROM deliveries {'WHERE invoiced_at IS NULL' if pending else ''} ORDER BY id")]
+
+    rows = []                                  # built now: the response streams after the request's connection is closed
+    for did in ids:
+        dn = delivery_dict(db, did)
+        for l in dn["lines"]:
+            rows.append([clean_num(v) for v in [dn["number"], dn["created_at"][:10], dn["so_number"] or "", dn["customer_ref"], dn["customer"], dn["nui"], dn["vat_no"],
+                       l["sku"], l["prodata_code"] or "", l["name"], l["customer_part"], l["qty"], l["unit"], l["unit_price"] if l["unit_price"] is not None else "",
+                       l["vat_rate"], l["net"], l["vat"], round(l["net"] + l["vat"], 2), " ".join(x["lot"] for x in l["lots"] if x["lot"]),
+                       dn["invoice_ref"] or ""]])
+    return csv_response("deliveries.csv", ["Fletëdërgesa", "Data", "Porosia", "Porosia e klientit", "Klienti", "NUI", "Nr. TVSH",
+                                           "Shifra", "Kodi Prodata", "Emërtimi", "Kodi i klientit", "Sasia", "Njësia", "Çmimi për njësi (EUR)",
+                                           "TVSH %", "Vlera pa TVSH", "TVSH", "Gjithsej", "Lotet", "Fatura"], rows)
 
 
 # ---------------------------------------------------------------- backups (admin only, see auth.allowed)
@@ -2847,6 +3306,10 @@ def today_list():                       # not cached as a whole: it differs per 
         add("po_late", late_po, "porosi blerjeje me vonesë", "purchases", "urgent", "Pritej të kishin ardhur")
         add("po_open", one("SELECT COUNT(*) FROM purchase_orders WHERE status IN ('ordered','partial')") - late_po,
             "porosi blerjeje që presin mallin", "purchases")
+        late_so = one("SELECT COUNT(*) FROM sales_orders WHERE status IN ('confirmed','partial') AND due_date < ?", today)
+        add("so_late", late_so, "porosi klientësh me vonesë", "sales", "urgent", "Data e dorëzimit ka kaluar")
+        add("so_open", one("SELECT COUNT(*) FROM sales_orders WHERE status IN ('confirmed','partial')") - late_so,
+            "porosi klientësh për t'u dërguar", "sales")
         try:
             plan = stocktake_plan().get_json()
             add("counts", plan["due"], "artikuj për t'u numëruar sipas planit", "counting")
@@ -2856,6 +3319,9 @@ def today_list():                       # not cached as a whole: it differs per 
         add("approvals", one("SELECT COUNT(*) FROM pending_counts WHERE status='pending'"), "numërime që presin miratimin tuaj", "counting", "urgent")
         add("norms", one("SELECT COUNT(*) FROM norm_versions WHERE status='proposed'") + one("SELECT COUNT(*) FROM price_proposals WHERE status='proposed'"),
             "norma ose çmime që presin miratimin tuaj", "costing")
+        add("to_invoice", one("""SELECT COUNT(*) FROM deliveries d WHERE d.invoiced_at IS NULL
+                                 AND EXISTS(SELECT 1 FROM movements m WHERE m.delivery_id=d.id GROUP BY m.delivery_id HAVING ABS(SUM(m.qty)) > 0.0005)"""),
+            "fletëdërgesa pa faturë (për Pro-Data)", "deliveries")
         stock = stock_summary(db)
         add("out", sum(1 for x in stock if x["min_stock"] > 0 and x["status"] == "out"), "artikuj pa stok", "an-reorder", "urgent")
         add("low", sum(1 for x in stock if x["min_stock"] > 0 and x["status"] == "low"), "artikuj nën minimum", "an-reorder")
@@ -2877,10 +3343,13 @@ def today_list():                       # not cached as a whole: it differs per 
 
 
 # ---------------------------------------------------------------- customers
+CUSTOMER_FIELDS = ("nui", "vat_no", "address", "phone", "email")
+
+
 @app.get("/api/customers")
 def list_customers():
     rows = get_db().execute(
-        """SELECT c.id, c.name, c.active, COUNT(m.id) AS issues, MAX(m.created_at) AS last
+        """SELECT c.id, c.name, c.active, c.nui, c.vat_no, c.address, c.phone, c.email, COUNT(m.id) AS issues, MAX(m.created_at) AS last
            FROM customers c LEFT JOIN movements m ON m.customer_id=c.id AND m.kind='OUT'
            GROUP BY c.id ORDER BY c.name""").fetchall()
     return jsonify([dict(r) for r in rows])
@@ -2895,11 +3364,13 @@ def update_customer(cid):
     if not before:
         raise ApiError("Klienti nuk u gjet", 404)
     name, active = text(d, "name", required=True), 1 if d.get("active", True) else 0
+    extra = {k: text(d, k, default=before[k])[:200] for k in CUSTOMER_FIELDS}
     try:
-        db.execute("UPDATE customers SET name=?, active=? WHERE id=?", (name, active, cid))
+        db.execute(f"UPDATE customers SET name=?, active=?, {', '.join(k + '=?' for k in CUSTOMER_FIELDS)} WHERE id=?",
+                   (name, active, *extra.values(), cid))
     except sqlite3.IntegrityError:
         raise ApiError(f"Klienti '{name}' ekziston", 409)
-    audit(db, "customer", cid, "update", name, **diff(dict(before), {"name": name, "active": active}, ("name", "active")))
+    audit(db, "customer", cid, "update", name, **diff(dict(before), {"name": name, "active": active, **extra}, ("name", "active", *CUSTOMER_FIELDS)))
     return jsonify(ok=True)
 
 
@@ -3108,6 +3579,14 @@ def update_settings():
             raise ApiError(f"Cilësim i panjohur: {k}")
         if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts", "ml_forecast"):
             v = "1" if v in (True, 1, "1", "true") else "0"
+        elif k in TEXT_SETTINGS:
+            v = str(v if v is not None else "").strip()
+            if len(v) > 200:
+                raise ApiError("Teksti është shumë i gjatë")
+        elif k == "default_vat":
+            v = f"{num(v, 'TVSH', 0, places=2):g}"
+            if float(v) not in VAT_RATES:
+                raise ApiError("TVSH duhet të jetë 0, 8 ose 18%")
         elif k == "alert_hour":
             v = str(int(num(v, "Ora", 0, places=0)))
             if not 0 <= int(v) <= 23:

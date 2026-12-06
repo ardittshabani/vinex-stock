@@ -213,6 +213,8 @@
   .today .lbl small { display:block; color:var(--muted); font-size:10.5px; }
   .today .today-empty { margin:0; padding:12px 14px; color:var(--muted); }
   @media (max-width:760px) { .today li button { min-height:52px; grid-template-columns:52px 1fr 16px; } .chain { flex-direction:column; } .chain .arrow { transform:rotate(90deg); align-self:center; } }
+  .polines tr.grp td { background:var(--hover); padding:7px 8px; width:auto; border-radius:3px; }
+  @media (max-width:760px) { .polines tr.grp { display:block; margin:6px 0 8px; } }
   details.morefields { margin:-2px 0 10px; } details.morefields > summary { cursor:pointer; color:var(--accent); font-weight:500; padding:4px 0; }
   #toast .toast-act { margin-left:10px; background:none; border:1px solid rgba(255,255,255,.5); color:#fff; border-radius:3px; padding:3px 10px; font:inherit; font-weight:600; cursor:pointer; }
   body.flash-ok::after, body.flash-bad::after { content:""; position:fixed; inset:0; pointer-events:none; z-index:100; animation:flash .45s ease-out forwards; }
@@ -534,7 +536,7 @@ const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
               ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-ml','Parashikimi (ML)','trend','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
               ['costing','Kostot standarde','coins','Kostot'],['pricelist','Lista e çmimeve','tag','Kostot'],['operations','Operacionet dhe tarifat','wrench','Kostot'],
-              ['purchases','Porositë e blerjes','doc','Blerjet'],['suppliers','Furnitorët','truck','Blerjet'],
+              ['sales','Porositë e klientëve','doc','Shitjet'],['deliveries','Fletëdërgesat','truck','Shitjet'],['purchases','Porositë e blerjes','doc','Blerjet'],['suppliers','Furnitorët','truck','Blerjet'],
               ['users','Përdoruesit','users','Administrimi'],['backups','Kopjet rezervë','disk','Administrimi'],
               ['settings','Cilësimet','gear','Administrimi'],['audit','Historiku i ndryshimeve','history','Administrimi']];
 const tabInfo = k => TABS.find(t => t[0] === k);
@@ -1664,6 +1666,232 @@ async function viewAnStocktake() {
   $('[data-csv]').onclick = () => downloadCSV('stocktake-differences.csv', ['Data', 'Shifra', 'Emërtimi', 'Lokacioni', 'Loti', 'Sistemi', 'Numëruar', 'Diferenca', 'Vlera (EUR)', 'Nga'], d.differences.map(r => [r.date, r.sku, r.name, r.location, r.lot, r.system, r.counted, r.diff, r.value, r.operator]));
 }
 
+/* ---------- sales orders and delivery notes (fletëdërgesa) ---------- */
+const SO_STATUS = { draft: ['off', 'Skicë'], confirmed: ['info', 'Konfirmuar'], partial: ['low', 'Pjesërisht dërguar'],
+                    delivered: ['ok', 'Dërguar'], closed: ['off', 'Mbyllur pa u plotësuar'], cancelled: ['off', 'Anuluar'] };
+const soPill = s => `<span class="pill ${SO_STATUS[s][0]}">${SO_STATUS[s][1]}</span>`;
+const PER = u => u === 'pcs' ? 1000 : 1;                       // pieces are priced per 1,000
+const perLabel = u => u === 'pcs' ? '€ për 1.000 copë' : `€ për ${UNIT(u)}`;
+const priceOf = (price, u) => price == null ? '—' : money(price * PER(u)) + (u === 'pcs' ? '<span class="unit">/1.000</span>' : '');
+async function viewSales() {
+  state.soFilter ??= 'open';
+  const list = await api('/sales-orders' + (state.soFilter === 'open' ? '?status=open' : ''));
+  const open = list.filter(o => ['confirmed', 'partial'].includes(o.status)), late = open.filter(o => o.late).length;
+  $('#view').innerHTML = phead('Porositë e klientëve', 'Çfarë kanë porositur klientët, çfarë është dërguar dhe çfarë mbetet',
+    isAdmin() ? `<button class="btn primary" onclick="soEditDialog()">${icon('plus')}Porosi e re</button>` : '') + `
+    ${state.soFilter === 'open' ? `<div class="strip" style="--n:3">
+      <div><div class="v">${open.length}</div><div class="l">Porosi për t'u dërguar${list.length - open.length ? `, ${list.length - open.length} skica` : ''}</div></div>
+      <div class="${late ? 'bad' : ''}"><div class="v">${late}</div><div class="l">Me vonesë (data e dorëzimit ka kaluar)</div></div>
+      <div><div class="v">${money(open.reduce((t, o) => t + (o.net || 0) * (1 - o.delivered_pct / 100), 0))}</div><div class="l">Vlera që mbetet për t'u dërguar, pa TVSH</div></div></div>` : ''}
+    <div class="filters"><div class="seg" role="group" aria-label="Shfaq"><button data-sf="open" class="${state.soFilter === 'open' ? 'on' : ''}">Të hapura</button><button data-sf="all" class="${state.soFilter === 'all' ? 'on' : ''}">Të gjitha</button></div></div>
+    <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Porosia</th><th>Klienti</th><th>Statusi</th><th>Dorëzimi</th><th class="num">Dërguar</th><th class="num">Vlera pa TVSH</th></tr></thead><tbody>
+      ${list.map(o => `<tr class="click" data-so="${o.id}"><td><span class="sku">${esc(o.number)}</span><div class="sub">${o.customer_ref ? 'Nr. i klientit ' + esc(o.customer_ref) + ' · ' : ''}${o.lines} ${o.lines === 1 ? 'artikull' : 'artikuj'}</div></td>
+        <td data-label="Klienti">${esc(o.customer)}</td><td data-label="Statusi">${soPill(o.status)}</td>
+        <td data-label="Dorëzimi" class="small ${o.late ? 'late' : ''}">${dmy(o.due_date)}${o.late ? ' · vonë' : ''}</td>
+        <td data-label="Dërguar" class="num">${o.delivered_pct}%</td><td data-label="Vlera" class="num">${o.net ? money(o.net) : '—'}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>${state.soFilter === 'open' ? 'Asnjë porosi e hapur' : 'Ende pa porosi klientësh'}</b>${isAdmin() ? 'Regjistroni porosinë kur klienti porosit; magazina e dërgon mallin nga këtu.' : 'Administratori regjistron porositë; magazina dërgon mallin me fletëdërgesë.'}</div>`}</section>
+    <p class="muted small">Malli dërgohet nga porosia (butoni Dërgo mallin): del nga stoku lot për lot dhe krijohet fletëdërgesa. Faturën, TVSH-në dhe fiskalizimin i bën Pro-Data, nga lista e fletëdërgesave pa faturë.</p>`;
+  $$('[data-sf]').forEach(b => b.onclick = () => { state.soFilter = b.dataset.sf; viewSales(); });
+  $$('[data-so]').forEach(tr => tr.onclick = () => soDialog(+tr.dataset.so));
+}
+async function soEditDialog(so) {
+  const [pr, custs] = await Promise.all([api('/sales-prices'), loadCustomers()]);
+  const cid = newId(), active = state.products.filter(p => p.active);
+  const lines = so ? so.lines : [{}];
+  const vatSel = v => `<select name="lv" aria-label="TVSH">${pr.vat_rates.map(r => `<option value="${r}" ${r === (v ?? pr.default_vat) ? 'selected' : ''}>${r}%</option>`).join('')}</select>`;
+  const row = l => { const p = state.products.find(x => x.id === l.product_id); return `<tr>
+    <td><input name="lp" list="soplist" required autocomplete="off" placeholder="Shifra ose emërtimi" value="${p ? esc(productLabel(p)) : ''}" aria-label="Artikulli"><div class="sub" data-info></div></td>
+    <td class="q"><input name="lq" type="number" step="any" min="0" inputmode="decimal" required placeholder="Sasia" value="${l.qty ?? ''}" aria-label="Sasia"></td>
+    <td class="c"><input name="lc" type="number" step="any" min="0" inputmode="decimal" placeholder="Çmimi" value="${l.unit_price != null && p ? +(l.unit_price * PER(p.unit)).toFixed(6) : ''}" aria-label="Çmimi"></td>
+    <td class="c" style="width:84px">${vatSel(l.vat_rate)}</td>
+    <td class="c" style="width:120px"><input name="lk" placeholder="Kodi i klientit" value="${esc(l.customer_part || '')}" aria-label="Kodi i artikullit te klienti"></td>
+    <td><button type="button" class="btn" data-rm title="Hiq rreshtin" aria-label="Hiq rreshtin">&times;</button></td></tr>`; };
+  const { form } = openDialog(`<form><h2>${so ? 'Ndrysho ' + esc(so.number) : 'Porosi e re e klientit'}</h2>
+    <div class="two"><div class="field"><label>Klienti</label><input name="customer" list="socust" required autocomplete="off" value="${esc(so?.customer || '')}" placeholder="Emri (klienti i ri shtohet)">
+        <datalist id="socust">${custs.filter(c => c.active).map(c => `<option value="${esc(c.name)}">`).join('')}</datalist></div>
+      <div class="field"><label>Nr. i porosisë së klientit (opsional)</label><input name="customer_ref" value="${esc(so?.customer_ref || '')}" placeholder="p.sh. PO-4411"></div></div>
+    <div class="field" style="max-width:240px"><label>Data e dorëzimit (opsionale)</label><input name="due_date" type="date" value="${esc(so?.due_date || '')}"></div>
+    <table class="polines"><thead><tr><th>Artikulli</th><th>Sasia</th><th>Çmimi</th><th>TVSH</th><th>Kodi i klientit</th><th></th></tr></thead><tbody id="solbody">${lines.map(row).join('')}</tbody></table>
+    <datalist id="soplist">${active.map(p => `<option value="${esc(productLabel(p))}">`).join('')}</datalist>
+    <button type="button" class="btn" id="soadd">${icon('plus')}Shto artikull</button>
+    <div class="field" style="margin-top:12px"><label>Shënim (opsional)</label><input name="note" value="${esc(so?.note || '')}"></div>
+    <div class="hint" id="sototal"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button>${so ? '<button class="btn primary">Ruaj porosinë</button>'
+      : '<button class="btn" value="draft">Ruaj si skicë</button><button class="btn primary" value="confirm">Ruaj dhe konfirmo</button>'}</div></form>`,
+    async (v, f, btn) => {
+      const out = $$('#solbody tr', f).map((tr, i) => {
+        const p = findProduct($('[name=lp]', tr).value);
+        if (!p) throw new Error(`Rreshti ${i + 1}: zgjidhni një artikull nga lista`);
+        const c = $('[name=lc]', tr).value;
+        return { product_id: p.id, qty: $('[name=lq]', tr).value, unit_price: c === '' ? null : +c / PER(p.unit),
+                 vat_rate: +$('[name=lv]', tr).value, customer_part: $('[name=lk]', tr).value };
+      });
+      const body = { customer: v.customer, customer_ref: v.customer_ref, due_date: v.due_date, note: v.note, lines: out };
+      if (so) { await api('/sales-orders/' + so.id, { method: 'PUT', body }); toast('Porosia u ruajt'); return; }
+      const r = await api('/sales-orders', { method: 'POST', body: { ...body, confirm: btn?.value === 'confirm', client_id: cid } });
+      toast(`${r.number} u krijua`);
+      state.tab = 'sales'; state.soFilter = 'open';
+    });
+  wideDialog();
+  const body = $('#solbody', form);
+  const refresh = () => {
+    let net = 0, tax = 0;
+    $$('tr', body).forEach(tr => {
+      const p = findProduct($('[name=lp]', tr).value), q = +$('[name=lq]', tr).value || 0, c = +$('[name=lc]', tr).value || 0, vat = +$('[name=lv]', tr).value;
+      const s = p && state.stock.find(x => x.id === p.id);
+      $('[data-info]', tr).textContent = p ? `${perLabel(p.unit)} · në stok ${fmt(s?.total ?? 0)} ${UNIT(p.unit)}` : '';
+      $('[name=lq]', tr).step = p?.unit === 'pcs' ? '1' : 'any';
+      const n = p ? q * c / PER(p.unit) : 0; net += n; tax += n * vat / 100;
+    });
+    $('#sototal').textContent = net ? `Pa TVSH ${money(net)} · TVSH ${money(tax)} · Gjithsej ${money(net + tax)}` : '';
+  };
+  body.addEventListener('input', e => {
+    if (e.target.name === 'lp') {
+      const p = findProduct(e.target.value), c = e.target.closest('tr').querySelector('[name=lc]');
+      if (p && !c.value && pr.prices[p.id] != null) c.value = +(pr.prices[p.id] * PER(p.unit)).toFixed(6);
+    }
+    refresh();
+  });
+  body.addEventListener('change', refresh);
+  body.addEventListener('click', e => { if (e.target.closest('[data-rm]') && $$('tr', body).length > 1) { e.target.closest('tr').remove(); refresh(); } });
+  $('#soadd', form).onclick = () => { body.insertAdjacentHTML('beforeend', row({})); $('tr:last-child [name=lp]', body).focus(); };
+  refresh();
+}
+async function soDialog(id) {
+  const so = await api('/sales-orders/' + id);
+  const open = ['confirmed', 'partial'].includes(so.status), untouched = !so.deliveries.length;
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<form method="dialog"><h2>${esc(so.number)} · ${esc(so.customer)}</h2>
+    <p style="margin:-6px 0 12px">${soPill(so.status)} <span class="muted small">${so.customer_ref ? 'Nr. i klientit ' + esc(so.customer_ref) + ' · ' : ''}nga ${esc(so.created_by)} · ${dmy(so.order_date)} · dorëzimi ${dmy(so.due_date)}</span>${so.late ? ' <span class="late small">vonë</span>' : ''}</p>
+    ${so.note ? `<div class="note">${esc(so.note)}</div>` : ''}
+    <div class="panel tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th class="num">Porositur</th><th class="num">Dërguar</th><th class="num">Mbetet</th><th class="num">Në stok</th><th class="num">Çmimi</th><th class="num">Vlera</th></tr></thead><tbody>
+      ${so.lines.map(l => `<tr><td><div class="sku">${esc(l.sku)}</div><div class="sub">${esc(l.name)}${l.customer_part ? ' · kodi i klientit ' + esc(l.customer_part) : ''}</div></td>
+        <td data-label="Porositur" class="num">${fmt(l.qty)}<span class="unit">${esc(UNIT(l.unit))}</span>${altLine(l.qty, l)}</td>
+        <td data-label="Dërguar" class="num">${fmt(l.delivered)}</td>
+        <td data-label="Mbetet" class="num strong">${l.remaining ? fmt(l.remaining) : '—'}</td>
+        <td data-label="Në stok" class="num ${open && l.remaining > l.free + 1e-9 ? 'late' : ''}">${fmt(l.on_hand)}${l.reserved_other ? `<div class="sub">${fmt(l.free)} të lira, ${fmt(l.reserved_other)} për porosi të tjera</div>` : ''}</td>
+        <td data-label="Çmimi" class="num">${priceOf(l.unit_price, l.unit)}<div class="sub">TVSH ${l.vat_rate}%</div></td>
+        <td data-label="Vlera" class="num">${l.unit_price != null ? money(l.net) : '—'}</td></tr>`).join('')}</tbody></table>
+      <div class="gridfoot"><span>${so.lines.length} artikuj</span><span>${so.net ? `Pa TVSH ${money(so.net)} · TVSH ${money(so.vat)} · <b>${money(so.total)}</b>` : ''}</span></div></div>
+    ${so.deliveries.length ? `<h3 class="small" style="margin:14px 0 6px">Fletëdërgesat</h3><ul class="feed">${so.deliveries.map(dn => `<li><span class="k">${icon('truck')}</span><div>
+      <div><button type="button" class="link" data-dn="${dn.id}">${esc(dn.number)}</button></div>
+      <div class="t">${esc(when(dn.created_at))} · ${esc(dn.created_by)} · ${dn.invoiced_at ? 'faturuar' + (dn.invoice_ref ? ' ' + esc(dn.invoice_ref) : '') : 'pa faturë'}</div></div><div></div></li>`).join('')}</ul>` : ''}
+    <div class="actions" style="flex-wrap:wrap">
+      ${isAdmin() && (so.status === 'draft' || (so.status === 'confirmed' && untouched)) ? '<button type="button" class="btn" data-act="cancelled" style="margin-right:auto">Anulo porosinë</button>' : ''}
+      ${isAdmin() && so.status === 'partial' ? '<button type="button" class="btn" data-act="closed" style="margin-right:auto" title="Pjesa që mbetet nuk dërgohet më">Mbyll pa u plotësuar</button>' : ''}
+      ${isAdmin() && ['draft', 'confirmed'].includes(so.status) && untouched ? '<button type="button" class="btn" data-edit>Ndrysho</button>' : ''}
+      ${isAdmin() && so.status === 'draft' ? '<button type="button" class="btn primary" data-act="confirmed">Konfirmo</button>' : ''}
+      <button class="btn">Mbyll</button>
+      ${canMove() && open ? '<button type="button" class="btn primary" data-dlv>Dërgo mallin</button>' : ''}</div></form>`;
+  wideDialog();
+  $('[data-edit]', dlg)?.addEventListener('click', () => { dlg.close(); soEditDialog(so); });
+  $('[data-dlv]', dlg)?.addEventListener('click', () => { dlg.close(); deliverDialog(so); });
+  $$('[data-dn]', dlg).forEach(b => b.onclick = () => deliveryDialog(+b.dataset.dn));
+  $$('[data-act]', dlg).forEach(b => b.onclick = async () => {
+    const msg = { cancelled: `Të anulohet ${so.number}?`, closed: `Të mbyllet ${so.number}? Pjesa që mbetet nuk do të dërgohet dhe nuk rezervon më stok.`, confirmed: '' }[b.dataset.act];
+    if (msg && !confirm(msg)) return;
+    try { await api(`/sales-orders/${so.id}/status`, { method: 'POST', body: { status: b.dataset.act } }); dlg.close(); toast('Porosia u përditësua'); await show(); }
+    catch (e) { toast(e.message); }
+  });
+  if (!dlg.open) dlg.showModal();
+}
+/* the warehouse loads the goods: oldest lot first, filled up to what is still to deliver */
+function deliverDialog(so) {
+  const cid = newId(), picks = [];
+  const groups = so.lines.filter(l => l.remaining > 0).map(l => {
+    let left = l.remaining;
+    const lots = (l.lots || []).map(x => {
+      const take = Math.max(0, Math.min(x.qty, left)); left -= take;
+      const i = picks.push({ line: l, lot: x }) - 1;
+      return `<tr><td><b>${esc(x.lot || 'pa lot')}</b>${x.certificates ? ' <span class="tag" title="Ka certifikatë">3.1</span>' : ''}<div class="sub">${esc(x.location)} · ${fmt(x.qty)} ${esc(UNIT(l.unit))}${x.first_in ? ' · ' + dmy(x.first_in) : ''}</div></td>
+        <td class="q"><input name="pk_${i}" type="number" min="0" step="${l.unit === 'pcs' ? '1' : 'any'}" inputmode="decimal" value="${take ? Math.round(take * 1000) / 1000 : ''}" aria-label="Sasia nga loti ${esc(x.lot || 'pa lot')}"></td><td></td><td></td></tr>`;
+    }).join('');
+    return `<tbody><tr class="grp"><td colspan="4"><span class="sku">${esc(l.sku)}</span> ${esc(l.name)} · mbetet <b>${fmt(l.remaining)} ${esc(UNIT(l.unit))}</b>${left > 0.0005 ? ` · <span class="late">mungojnë ${fmt(Math.round(left * 1000) / 1000)} në stok</span>` : ''}</td></tr>
+      ${lots || '<tr><td colspan="4" class="muted">Nuk ka në stok</td></tr>'}</tbody>`;
+  }).join('');
+  openDialog(`<form><h2>Dërgo mallin · ${esc(so.number)}</h2>
+    <p class="muted" style="margin:-6px 0 10px">${esc(so.customer)} · Loti më i vjetër është i pari. Ndryshoni sasitë sipas asaj që ngarkohet realisht; pjesa tjetër mbetet e hapur në porosi.</p>
+    <table class="polines"><thead><tr><th>Loti</th><th>Dërgo</th><th></th><th></th></tr></thead>${groups}</table>
+    <div class="two"><div class="field"><label>Automjeti / targa (opsionale)</label><input name="vehicle" placeholder="p.sh. 01-123-AB"></div><div class="field"><label>Shënim (opsional)</label><input name="note"></div></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Krijo fletëdërgesën</button></div></form>`,
+    async (v, f) => {
+      const body = picks.map((p, i) => ({ line_id: p.line.id, location_id: p.lot.location_id, lot: p.lot.lot, qty: f['pk_' + i]?.value })).filter(p => +p.qty > 0);
+      if (!body.length) throw new Error('Shkruani sasinë që dërgohet për së paku një artikull');
+      const r = await api(`/sales-orders/${so.id}/deliver`, { method: 'POST', body: { picks: body, vehicle: v.vehicle, note: v.note, client_id: cid } });
+      toast(`${r.number} u krijua`, { label: 'Printo', run: () => printDelivery(r.id) });
+      state.tab = 'sales';
+    });
+  wideDialog();
+}
+async function deliveryDialog(id) {
+  const dn = await api('/deliveries/' + id);
+  const dlg = $('#dlg');
+  dlg.innerHTML = `<form method="dialog"><h2>Fletëdërgesa ${esc(dn.number)}</h2>
+    <p class="muted small" style="margin:-6px 0 12px">${esc(dn.customer)} · ${esc(when(dn.created_at))} · ${esc(dn.created_by)}${dn.so_number ? ' · porosia ' + esc(dn.so_number) : ''}${dn.vehicle ? ' · ' + esc(dn.vehicle) : ''} · ${dn.invoiced_at ? 'faturuar' + (dn.invoice_ref ? ' ' + esc(dn.invoice_ref) : '') : 'pa faturë'}</p>
+    ${dn.lines.length ? `<div class="panel tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th class="num">Sasia</th><th>Lotet</th><th class="num">Vlera pa TVSH</th></tr></thead><tbody>
+    ${dn.lines.map(l => `<tr><td><div class="sku">${esc(l.sku)}</div><div class="sub">${esc(l.name)}${l.customer_part ? ' · ' + esc(l.customer_part) : ''}</div></td>
+      <td data-label="Sasia" class="num">${fmt(l.qty)}<span class="unit">${esc(UNIT(l.unit))}</span>${altLine(l.qty, l)}</td>
+      <td data-label="Lotet">${l.lots.map(x => x.lot ? `<button type="button" class="link" data-trace="${esc(x.lot)}">${esc(x.lot)}</button> ${fmt(x.qty)}` : fmt(x.qty)).join('<br>')}</td>
+      <td data-label="Vlera" class="num">${l.unit_price != null ? money(l.net) : '—'}</td></tr>`).join('')}</tbody></table>
+      <div class="gridfoot"><span>${dn.weight_kg ? 'Pesha rreth ' + fmt(dn.weight_kg) + ' kg' : ''}</span><span>${dn.net ? `Pa TVSH ${money(dn.net)} · TVSH ${money(dn.vat)} · <b>${money(dn.total)}</b>` : ''}</span></div></div>`
+      : '<div class="note">Kjo fletëdërgesë është stornuar plotësisht.</div>'}
+    <div class="actions"><button class="btn">Mbyll</button>${dn.lines.length ? '<button type="button" class="btn primary" data-print>Printo</button>' : ''}</div></form>`;
+  wideDialog();
+  $('[data-print]', dlg)?.addEventListener('click', () => printDelivery(id));
+  if (!dlg.open) dlg.showModal();
+}
+async function printDelivery(id) {
+  const w = window.open('', '_blank');             // opened before any await, so the browser does not block it
+  if (!w) { toast('Lejoni dritaret e reja (pop-up) për të printuar'); return; }
+  const dn = await api('/deliveries/' + id), c = dn.company;
+  let n = 0;
+  const rows = dn.lines.flatMap(l => l.lots.map(x => `<tr><td class="n">${++n}</td><td>${esc(l.sku)}</td><td>${esc(l.customer_part || '')}</td><td>${esc(l.name)}</td><td>${esc(x.lot)}</td>
+    <td class="n">${fmt(x.qty)}</td><td>${esc(UNIT(l.unit))}</td></tr>`)).join('');
+  w.document.write(`<!doctype html><html lang="sq"><head><meta charset="utf-8"><title>${esc(dn.number)}</title><style>
+    body{font:11.5px/1.45 system-ui,sans-serif;color:#111;margin:28px} h1{font-size:19px;margin:0;letter-spacing:.04em} table{width:100%;border-collapse:collapse;margin-top:16px}
+    th,td{border-bottom:1px solid #bbb;padding:5px 4px;text-align:left;vertical-align:top} th{font-size:10.5px;text-transform:uppercase;color:#444} th.n,td.n{text-align:right}
+    .top{display:flex;justify-content:space-between;gap:24px;align-items:flex-start} .box{border:1px solid #999;padding:8px 10px;min-width:230px} .muted{color:#555}
+    .meta{display:grid;grid-template-columns:repeat(4,auto);gap:4px 18px;margin-top:14px} .meta b{display:block;font-size:10px;color:#555;font-weight:500;text-transform:uppercase}
+    .sign{display:grid;grid-template-columns:repeat(3,1fr);gap:28px;margin-top:56px} .sign div{border-top:1px solid #111;padding-top:4px;text-align:center}
+    @media print{body{margin:12mm}}</style></head><body>
+    <div class="top"><div><h1>FLETËDËRGESË</h1><div style="font-size:15px;margin-top:2px">${esc(dn.number)}</div></div>
+      <div class="box"><b>${esc(c.company_name || '')}</b>${c.company_address ? '<br>' + esc(c.company_address) : ''}${c.company_nui ? '<br>NUI ' + esc(c.company_nui) : ''}${c.company_vat_no ? '<br>Nr. TVSH ' + esc(c.company_vat_no) : ''}${c.company_phone ? '<br>Tel. ' + esc(c.company_phone) : ''}</div></div>
+    <div class="top" style="margin-top:16px"><div class="box"><span class="muted">Klienti</span><br><b>${esc(dn.customer)}</b>${dn.address ? '<br>' + esc(dn.address) : ''}${dn.nui ? '<br>NUI ' + esc(dn.nui) : ''}${dn.vat_no ? '<br>Nr. TVSH ' + esc(dn.vat_no) : ''}</div>
+      <div class="meta"><div><b>Data</b>${dmy(dn.created_at)}</div><div><b>Porosia</b>${esc(dn.so_number || '—')}</div><div><b>Nr. i klientit</b>${esc(dn.customer_ref || '—')}</div><div><b>Automjeti</b>${esc(dn.vehicle || '—')}</div></div></div>
+    <table><thead><tr><th class="n">Nr.</th><th>Shifra</th><th>Kodi i klientit</th><th>Përshkrimi</th><th>Loti</th><th class="n">Sasia</th><th>Njësia</th></tr></thead><tbody>${rows}</tbody></table>
+    <p style="text-align:right;margin-top:8px">${dn.weight_kg ? `Pesha neto rreth <b>${fmt(dn.weight_kg)} kg</b>` : ''}</p>
+    ${dn.note ? `<p>${esc(dn.note)}</p>` : ''}
+    <div class="sign"><div>Dorëzoi</div><div>Transportuesi</div><div>Pranoi (emri, nënshkrimi)</div></div></body></html>`);
+  w.document.close(); w.focus(); setTimeout(() => printWin(w), 300);
+}
+async function viewDeliveries() {
+  state.dnPending ??= false;
+  const list = await api('/deliveries' + (state.dnPending ? '?pending=1' : ''));
+  const open = list.filter(d => !d.invoiced_at && !d.reversed);
+  $('#view').innerHTML = phead('Fletëdërgesat', 'Malli i dërguar klientëve; faturën e bën Pro-Data', isAdmin() ? `
+      <a class="btn" href="/api/export/deliveries.csv?pending=1">${icon('download')}Pa faturë, për Pro-Data (CSV)</a>
+      ${open.length ? '<button class="btn primary" id="dninv">Shëno si të faturuara</button>' : ''}` : '') + `
+    <div class="filters"><div class="seg" role="group" aria-label="Shfaq"><button data-dp="1" class="${state.dnPending ? 'on' : ''}">Pa faturë</button><button data-dp="0" class="${state.dnPending ? '' : 'on'}">Të gjitha</button></div></div>
+    <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr>${isAdmin() ? '<th><input type="checkbox" id="dnall" aria-label="Zgjidh të gjitha pa faturë"></th>' : ''}<th>Fletëdërgesa</th><th>Klienti</th><th>Porosia</th><th>Data</th><th class="num">Vlera pa TVSH</th><th>Fatura</th></tr></thead><tbody>
+      ${list.map(d => `<tr class="click ${d.reversed ? 'dim' : ''}" data-dn="${d.id}">${isAdmin() ? `<td>${!d.invoiced_at && !d.reversed ? `<input type="checkbox" class="dnsel" value="${d.id}" aria-label="Zgjidh ${esc(d.number)}">` : ''}</td>` : ''}
+        <td><span class="sku">${esc(d.number)}</span><div class="sub">${d.products} ${d.products === 1 ? 'artikull' : 'artikuj'} · ${esc(d.created_by)}</div></td><td data-label="Klienti">${esc(d.customer)}</td>
+        <td data-label="Porosia">${esc(d.so_number || '')}</td><td data-label="Data" class="small">${esc(when(d.created_at))}</td>
+        <td data-label="Vlera" class="num">${d.net ? money(d.net) : '—'}</td>
+        <td data-label="Fatura">${d.reversed ? '<span class="pill off">Stornuar</span>' : d.invoiced_at ? `<span class="pill ok">Faturuar</span> <span class="small">${esc(d.invoice_ref || '')}</span>` : '<span class="pill low">Pa faturë</span>'}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>${state.dnPending ? 'Asnjë fletëdërgesë pa faturë' : 'Ende pa fletëdërgesa'}</b>Fletëdërgesa krijohet kur magazina dërgon mallin nga një porosi klienti.</div>`}</section>
+    <p class="muted small">Pro-Data bën faturën, TVSH-në dhe fiskalizimin. Shkarkoni CSV-në e fletëdërgesave pa faturë, futini në Pro-Data, pastaj zgjidhini këtu dhe shënojini si të faturuara me numrin e faturës.</p>`;
+  $$('[data-dp]').forEach(b => b.onclick = () => { state.dnPending = b.dataset.dp === '1'; viewDeliveries(); });
+  $$('[data-dn]').forEach(tr => tr.onclick = e => { if (!e.target.closest('input')) deliveryDialog(+tr.dataset.dn); });
+  $('#dnall')?.addEventListener('change', e => $$('.dnsel').forEach(c => c.checked = e.target.checked));
+  $('#dninv')?.addEventListener('click', () => {
+    const picked = $$('.dnsel').filter(c => c.checked).map(c => +c.value), ids = picked.length ? picked : open.map(d => d.id);
+    openDialog(`<form><h2>Shëno si të faturuara</h2><p class="muted">${ids.length} ${ids.length === 1 ? 'fletëdërgesë' : 'fletëdërgesa'}${picked.length ? ' të zgjedhura' : ' (të gjitha pa faturë)'} janë faturuar në Pro-Data.</p>
+      <div class="field"><label>Numri i faturës (opsional)</label><input name="invoice_ref" placeholder="p.sh. F-2026-0412"></div>
+      <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Shëno</button></div></form>`,
+      async v => { const r = await api('/deliveries/invoiced', { method: 'POST', body: { ids, invoice_ref: v.invoice_ref } }); toast(`${r.marked} u shënuan si të faturuara`); });
+  });
+}
+
 /* ---------- purchase orders ---------- */
 const PO_STATUS = { draft: ['off', 'Skicë'], ordered: ['info', 'Porositur'], partial: ['low', 'Pjesërisht pranuar'],
                     received: ['ok', 'Pranuar'], closed: ['off', 'Mbyllur pa u plotësuar'], cancelled: ['off', 'Anuluar'] };
@@ -2123,9 +2351,14 @@ async function viewAnCustomers() {
   $$('[data-cedit]').forEach(b => b.onclick = async () => {
     const c = (await loadCustomers()).find(x => x.id === +b.dataset.cedit);
     openDialog(`<form><h2>Ndrysho klientin</h2><div class="field"><label>Emri</label><input name="name" required value="${esc(c.name)}"></div>
-      <div class="field row"><input type="checkbox" id="cact" ${c.active ? 'checked' : ''}><label for="cact">Aktiv (sugjerohet te Dalja)</label></div>
+      <div class="two"><div class="field"><label>NUI (numri unik i biznesit)</label><input name="nui" value="${esc(c.nui || '')}" inputmode="numeric"></div>
+        <div class="field"><label>Nr. i TVSH-së</label><input name="vat_no" value="${esc(c.vat_no || '')}"></div></div>
+      <div class="field"><label>Adresa</label><input name="address" value="${esc(c.address || '')}"></div>
+      <div class="two"><div class="field"><label>Telefoni</label><input name="phone" type="tel" value="${esc(c.phone || '')}"></div>
+        <div class="field"><label>Email</label><input name="email" type="email" value="${esc(c.email || '')}"></div></div>
+      <div class="field row"><input type="checkbox" id="cact" ${c.active ? 'checked' : ''}><label for="cact">Aktiv (sugjerohet te Dalja dhe te porositë)</label></div>
       <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj</button></div></form>`,
-      async (v, f2) => { await api('/customers/' + c.id, { method: 'PUT', body: { name: v.name, active: $('#cact', f2).checked } }); toast('Klienti u ruajt'); });
+      async (v, f2) => { await api('/customers/' + c.id, { method: 'PUT', body: { ...v, active: $('#cact', f2).checked } }); toast('Klienti u ruajt'); });
   });
 }
 
@@ -2154,6 +2387,15 @@ async function viewSettings() {
         <div class="field"><label>Marzha e parazgjedhur për listat e çmimeve, %</label><input name="default_margin_pct" type="number" min="0" max="90" step="any" value="${esc(s.default_margin_pct)}"></div></div>
       <div class="field row"><input type="checkbox" id="mlon" ${on('ml_forecast')}><label for="mlon">Riporositja përdor parashikimin e mësuar (ML) për artikujt me 20+ javë histori</label></div>
       <button class="btn primary">Ruaj</button></form></section>
+    <section class="panel"><div class="ph"><h2>Shitjet dhe dokumentet</h2></div><form id="setsales">
+      <p class="muted small">Shtypen në fletëdërgesa.</p>
+      <div class="two"><div class="field"><label>Emri i kompanisë</label><input name="company_name" value="${esc(s.company_name || '')}"></div>
+        <div class="field"><label>NUI</label><input name="company_nui" value="${esc(s.company_nui || '')}"></div></div>
+      <div class="two"><div class="field"><label>Nr. i TVSH-së</label><input name="company_vat_no" value="${esc(s.company_vat_no || '')}"></div>
+        <div class="field"><label>Telefoni</label><input name="company_phone" value="${esc(s.company_phone || '')}"></div></div>
+      <div class="field"><label>Adresa</label><input name="company_address" value="${esc(s.company_address || '')}"></div>
+      <div class="field" style="max-width:240px"><label>TVSH e parazgjedhur në porosi</label><select name="default_vat">${[18, 8, 0].map(r => `<option value="${r}" ${+s.default_vat === r ? 'selected' : ''}>${r}%</option>`).join('')}</select></div>
+      <button class="btn primary">Ruaj</button></form></section>
     <section class="panel"><div class="ph"><h2>Prodata</h2></div>
       <p>Sinkronizimi automatik pret dokumentacionin e API-së së Prodata. Deri atëherë: shkarkoni lëvizjet që nuk janë futur ende në Prodata, futini atje, pastaj shënojini si të futura.</p>
       <dl class="kv"><dt>Pa u futur në Prodata</dt><dd><b>${fmt(d.prodata_pending)}</b> lëvizje</dd></dl>
@@ -2165,6 +2407,7 @@ async function viewSettings() {
   </div>`;
   const save = async body => { try { await api('/admin/settings', { method: 'PUT', body }); toast('Cilësimet u ruajtën'); state.baseAt = 0; await loadBase(true); } catch (e) { toast(e.message); } };
   $('#setcount').onsubmit = e => { e.preventDefault(); const f = e.target; save({ blind_counts: $('#blind').checked, approval_value: f.approval_value.value, approval_pct: f.approval_pct.value }); };
+  $('#setsales').onsubmit = e => { e.preventDefault(); save(Object.fromEntries(new FormData(e.target).entries())); };
   $('#setcost').onsubmit = e => { e.preventDefault(); save({ cost_tolerance_pct: e.target.cost_tolerance_pct.value, default_margin_pct: e.target.default_margin_pct.value, ml_forecast: $('#mlon').checked }); };
   $('#setnotify').onsubmit = e => { e.preventDefault(); save({ daily_alerts: $('#daily').checked, weekly_report: $('#weekly').checked, error_alerts: $('#erral').checked, alert_hour: e.target.alert_hour.value }); };
   const send = what => async e => {
@@ -2846,7 +3089,7 @@ function productionFinishDialog(o) {
 }
 
 /* ---------- "Sot": what this person should do now ---------- */
-const TODAY_GO = { purchases: () => { state.poFilter = 'open'; }, production: () => { state.prodAll = false; }, counting: () => { state.planAll = false; },
+const TODAY_GO = { purchases: () => { state.poFilter = 'open'; }, sales: () => { state.soFilter = 'open'; }, deliveries: () => { state.dnPending = true; }, production: () => { state.prodAll = false; }, counting: () => { state.planAll = false; },
   'an-reorder': () => { state.insAll = false; }, costing: () => { state.costFilter = 'pending'; } };
 function todayPanel(t) {
   if (!t || t.role === 'viewer') return '';
@@ -2862,7 +3105,7 @@ const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
   'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
   purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups, counting: viewCounting, 'an-customers': viewAnCustomers,
-  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
+  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, sales: viewSales, deliveries: viewDeliveries, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

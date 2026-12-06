@@ -45,7 +45,7 @@ jobs:
           pip install -r requirements.txt
           export VINEX_ADMIN_PASSWORD=ci-check-pass-1 VINEX_STOCK_DB=$RUNNER_TEMP/stock.db
           python seed_demo.py > /dev/null
-          nohup python app.py > $RUNNER_TEMP/server.log 2>&1 &
+          nohup python -u app.py > $RUNNER_TEMP/server.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:5000/healthz && break; sleep 1; done
       - name: Run the app in an iPhone simulator
         run: |
@@ -63,10 +63,12 @@ jobs:
           xcrun simctl launch "$udid" com.vinexfasteners.stock -serverURL http://127.0.0.1:5000
           for i in $(seq 1 30); do grep -q '"GET / HTTP' $RUNNER_TEMP/server.log && break; sleep 1; done
           sleep 6; xcrun simctl io "$udid" screenshot shots/2-login.png
-          echo "--- page log:"; xcrun simctl spawn "$udid" log show --last 10m --style compact --predicate 'eventMessage CONTAINS "VinexJS"' | tail -20 || true
+          xcrun simctl spawn "$udid" log show --last 10m --style compact --predicate 'eventMessage CONTAINS "VinexJS"' > pagelog.txt || true
+          echo "--- page log:"; grep VinexJS pagelog.txt | grep -v "log show" | tail -20
           echo "--- requests from the app:"; grep -E '"GET (/|/static|/api)' $RUNNER_TEMP/server.log | head -20
           grep -q '"GET / HTTP/1.1" 200' $RUNNER_TEMP/server.log || { echo "the app did not load the web app"; exit 1; }
-          grep -q 'GET /static/' $RUNNER_TEMP/server.log || grep -q 'GET /api/' $RUNNER_TEMP/server.log || { echo "the page did not run"; exit 1; }
+          grep -q 'VinexJS loaded: sign-in shown=true' pagelog.txt || { echo "the sign-in page did not appear"; exit 1; }
+          if grep -E 'VinexJS (error|rejection)' pagelog.txt; then echo "the page has script errors"; exit 1; fi
       - name: Keep screenshots and the simulator app
         if: always()
         run: cd ios/build/Build/Products/Debug-iphonesimulator 2>/dev/null && zip -qr $GITHUB_WORKSPACE/shots/VinexStock-simulator.app.zip VinexStock.app || true

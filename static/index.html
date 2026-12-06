@@ -215,6 +215,8 @@
   @media (max-width:760px) { .today li button { min-height:52px; grid-template-columns:52px 1fr 16px; } .chain { flex-direction:column; } .chain .arrow { transform:rotate(90deg); align-self:center; } }
   .polines tr.grp td { background:var(--hover); padding:7px 8px; width:auto; border-radius:3px; }
   @media (max-width:760px) { .polines tr.grp { display:block; margin:6px 0 8px; } }
+  .polines tr.bad input { border-color:var(--out); background:var(--out-bg); }
+  .polines tr.dim td { opacity:.6; }
   details.morefields { margin:-2px 0 10px; } details.morefields > summary { cursor:pointer; color:var(--accent); font-weight:500; padding:4px 0; }
   #toast .toast-act { margin-left:10px; background:none; border:1px solid rgba(255,255,255,.5); color:#fff; border-radius:3px; padding:3px 10px; font:inherit; font-weight:600; cursor:pointer; }
   body.flash-ok::after, body.flash-bad::after { content:""; position:fixed; inset:0; pointer-events:none; z-index:100; animation:flash .45s ease-out forwards; }
@@ -454,6 +456,7 @@ const ICONS = {
   disk: '<ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/>',
   factory: '<path d="M3 20.5V10l5.5 3.2V10l5.5 3.2V5.5h7v15z"/><path d="M7 17h2M12 17h2M17 17h1.5"/>',
   tag: '<path d="M3.5 12.5 12 4h7.5v7.5L11 20z"/><circle cx="15.5" cy="8.5" r="1.4"/>',
+  shield: '<path d="M12 3 19 6v5.5c0 4.3-3 7.8-7 9.5-4-1.7-7-5.2-7-9.5V6z"/><path d="m8.8 12 2.2 2.2 4.2-4.4"/>',
   wrench: '<path d="M14.5 6.5a4 4 0 0 0 5 5l-8.5 8.5a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1-2-2z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/>',
   history: '<path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/><path d="M12 8v4l3 2"/>',
@@ -531,7 +534,7 @@ const state = { tab: 'dashboard', user: null, users: [], products: [], locations
   stockSort: { key: 'sku', dir: 1 }, movQ: '', movKind: '', movProduct: null,
   lead: store.get('vinex.lead', 14), insView: store.get('vinex.insView', 'reorder'), window: store.get('vinex.window', 90), insAll: false };
 const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','stock','Stoku'],['movements','Lëvizjet','moves','Stoku'],['counting','Plani i numërimit','clip','Stoku'],
-              ['production','Urdhrat e prodhimit','factory','Prodhimi'],['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
+              ['production','Urdhrat e prodhimit','factory','Prodhimi'],['quality','Cilësia','shield','Prodhimi'],['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
               ['an-overview','Përmbledhja','insights','Analitika'],['an-product','Analiza e artikullit','trend','Analitika'],
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
               ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-ml','Parashikimi (ML)','trend','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
@@ -1801,10 +1804,10 @@ function deliverDialog(so) {
   const groups = so.lines.filter(l => l.remaining > 0).map(l => {
     let left = l.remaining;
     const lots = (l.lots || []).map(x => {
-      const take = Math.max(0, Math.min(x.qty, left)); left -= take;
+      const blocked = qcBlocked(x), take = blocked ? 0 : Math.max(0, Math.min(x.qty, left)); left -= take;
       const i = picks.push({ line: l, lot: x }) - 1;
-      return `<tr><td><b>${esc(x.lot || 'pa lot')}</b>${x.certificates ? ' <span class="tag" title="Ka certifikatë">3.1</span>' : ''}<div class="sub">${esc(x.location)} · ${fmt(x.qty)} ${esc(UNIT(l.unit))}${x.first_in ? ' · ' + dmy(x.first_in) : ''}</div></td>
-        <td class="q"><input name="pk_${i}" type="number" min="0" step="${l.unit === 'pcs' ? '1' : 'any'}" inputmode="decimal" value="${take ? Math.round(take * 1000) / 1000 : ''}" aria-label="Sasia nga loti ${esc(x.lot || 'pa lot')}"></td><td></td><td></td></tr>`;
+      return `<tr${blocked ? ' class="dim"' : ''}><td><b>${esc(x.lot || 'pa lot')}</b>${x.certificates ? ' <span class="tag" title="Ka certifikatë">3.1</span>' : ''} ${qcPill(x.qc)}<div class="sub">${esc(x.location)} · ${fmt(x.qty)} ${esc(UNIT(l.unit))}${x.first_in ? ' · ' + dmy(x.first_in) : ''}</div></td>
+        <td class="q"><input name="pk_${i}" ${blocked ? 'disabled' : ''} type="number" min="0" step="${l.unit === 'pcs' ? '1' : 'any'}" inputmode="decimal" value="${take ? Math.round(take * 1000) / 1000 : ''}" aria-label="Sasia nga loti ${esc(x.lot || 'pa lot')}"></td><td></td><td></td></tr>`;
     }).join('');
     return `<tbody><tr class="grp"><td colspan="4"><span class="sku">${esc(l.sku)}</span> ${esc(l.name)} · mbetet <b>${fmt(l.remaining)} ${esc(UNIT(l.unit))}</b>${left > 0.0005 ? ` · <span class="late">mungojnë ${fmt(Math.round(left * 1000) / 1000)} në stok</span>` : ''}</td></tr>
       ${lots || '<tr><td colspan="4" class="muted">Nuk ka në stok</td></tr>'}</tbody>`;
@@ -1835,9 +1838,10 @@ async function deliveryDialog(id) {
       <td data-label="Vlera" class="num">${l.unit_price != null ? money(l.net) : '—'}</td></tr>`).join('')}</tbody></table>
       <div class="gridfoot"><span>${dn.weight_kg ? 'Pesha rreth ' + fmt(dn.weight_kg) + ' kg' : ''}</span><span>${dn.net ? `Pa TVSH ${money(dn.net)} · TVSH ${money(dn.vat)} · <b>${money(dn.total)}</b>` : ''}</span></div></div>`
       : '<div class="note">Kjo fletëdërgesë është stornuar plotësisht.</div>'}
-    <div class="actions"><button class="btn">Mbyll</button>${dn.lines.length ? '<button type="button" class="btn primary" data-print>Printo</button>' : ''}</div></form>`;
+    <div class="actions"><button class="btn">Mbyll</button>${dn.lines.length ? '<button type="button" class="btn" data-cert>Certifikata EN 10204</button><button type="button" class="btn primary" data-print>Printo</button>' : ''}</div></form>`;
   wideDialog();
   $('[data-print]', dlg)?.addEventListener('click', () => printDelivery(id));
+  $('[data-cert]', dlg)?.addEventListener('click', () => printCertificate(id));
   if (!dlg.open) dlg.showModal();
 }
 async function printDelivery(id) {
@@ -1890,6 +1894,186 @@ async function viewDeliveries() {
       <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Shëno</button></div></form>`,
       async v => { const r = await api('/deliveries/invoiced', { method: 'POST', body: { ids, invoice_ref: v.invoice_ref } }); toast(`${r.marked} u shënuan si të faturuara`); });
   });
+}
+
+/* ---------- lot quality: inspections, holds, certificates ---------- */
+const QC_STATUS = { hold: ['out', 'I bllokuar'], rejected: ['off', 'I refuzuar'], released: ['ok', 'I lëshuar'] };
+const qcPill = s => s && QC_STATUS[s] ? `<span class="pill ${QC_STATUS[s][0]}">${QC_STATUS[s][1]}</span>` : '';
+const STAGE_LABEL = { incoming: 'Në pranim', in_process: 'Gjatë prodhimit', final: 'Final' };
+const canInspect = () => ['admin', 'staff', 'engineer'].includes(state.user?.role);
+const canDecide = () => ['admin', 'engineer'].includes(state.user?.role);
+const qcBlocked = l => l.qc === 'hold' || l.qc === 'rejected';
+const specText = r => r.spec_min != null && r.spec_max != null ? `${fmt(r.spec_min)} – ${fmt(r.spec_max)}`
+  : r.spec_min != null ? `≥ ${fmt(r.spec_min)}` : r.spec_max != null ? `≤ ${fmt(r.spec_max)}` : 'vizuale';
+const resultPill = r => r === 'pass' ? '<span class="pill ok">Kaloi</span>' : '<span class="pill out">Dështoi</span>';
+
+async function viewQuality() {
+  const q = await api('/quality');
+  $('#view').innerHTML = phead('Cilësia', 'Kontrolli i loteve: matjet, bllokimi dhe lirimi', `
+      ${canDecide() ? `<button class="btn" id="qcplan">${icon('clip')}Plani i kontrollit</button>` : ''}
+      ${canInspect() ? `<button class="btn primary" id="qcnew">${icon('plus')}Kontroll i ri</button>` : ''}`) + `
+    <section class="panel tablewrap"><div class="ph"><h2>Lotet e bllokuara dhe të refuzuara</h2></div>
+    ${q.lots.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th>Loti</th><th>Statusi</th><th class="num">Në stok</th><th>Arsyeja</th><th></th></tr></thead><tbody>
+      ${q.lots.map((l, i) => `<tr><td><div class="sku">${esc(l.sku)}</div><div class="sub">${esc(l.name)}</div></td>
+        <td data-label="Loti"><button type="button" class="link" data-trace="${esc(l.lot)}">${esc(l.lot)}</button></td>
+        <td data-label="Statusi">${qcPill(l.status)}</td>
+        <td data-label="Në stok" class="num">${fmt(l.on_hand || 0)}<span class="unit">${esc(UNIT(l.unit))}</span>${l.locations ? `<div class="sub">${esc(l.locations)}</div>` : ''}</td>
+        <td data-label="Arsyeja" class="small">${esc(l.reason)}<div class="sub">${esc(l.updated_by)}, ${esc(when(l.updated_at))}</div></td>
+        <td>${canDecide() ? `<button type="button" class="btn" data-lotact="${i}" data-st="released">Lësho</button>${l.status === 'hold' ? ` <button type="button" class="btn" data-lotact="${i}" data-st="rejected">Refuzo</button>` : ''}`
+              : canInspect() && l.status === 'hold' ? `<button type="button" class="btn" data-qci="${i}">Kontrollo</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty"><b>Asnjë lot i bllokuar</b>Një kontroll që dështon e bllokon lotin: nuk mund të dërgohet as të përdoret në prodhim derisa ta lirojë inxhinieri ose admini.</div>'}</section>
+    <section class="panel tablewrap"><div class="ph"><h2>Kontrollet e fundit</h2></div>
+    ${q.inspections.length ? `<table class="cards"><thead><tr><th>Kontrolli</th><th>Artikulli</th><th>Loti</th><th>Faza</th><th>Rezultati</th><th>Kush</th></tr></thead><tbody>
+      ${q.inspections.map(x => `<tr class="click" data-insp="${x.id}"><td><span class="sku">${esc(x.number)}</span></td><td data-label="Artikulli">${esc(x.sku)}</td>
+        <td data-label="Loti">${esc(x.lot)}</td><td data-label="Faza">${STAGE_LABEL[x.stage]}</td>
+        <td data-label="Rezultati">${resultPill(x.result)}${x.checks ? ` <span class="small muted">${x.checks - x.failed}/${x.checks} brenda tolerancës</span>` : ''}</td>
+        <td data-label="Kush" class="small">${esc(x.created_by)}, ${esc(when(x.created_at))}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty"><b>Ende pa kontrolle</b>Regjistroni matjet e një loti me “Kontroll i ri”, ose nga gjurmimi i lotit.</div>'}</section>
+    <section class="panel"><div class="ph"><h2>Artikujt me plan kontrolli</h2></div>
+      ${q.plans.length ? `<p>${q.plans.map(p => canDecide() ? `<button type="button" class="tag" data-plan="${p.id}">${esc(p.sku)} · ${p.checks}</button>` : `<span class="tag">${esc(p.sku)} · ${p.checks}</span>`).join(' ')}</p>` : '<p class="muted">Asnjë ende. Plani tregon çfarë matet (p.sh. diametri, fortësia HRC, shtresa e zinkut) dhe tolerancat.</p>'}
+      <p class="muted small">${q.hold_new_lots ? 'Lotet e reja të artikujve me plan bllokohen automatikisht deri sa të kalojnë kontrollin.' : 'Lotet e reja nuk bllokohen automatikisht.'}${isAdmin() ? ' Ndryshohet te Cilësimet.' : ''}</p></section>`;
+  $('#qcnew')?.addEventListener('click', () => inspectDialog());
+  $('#qcplan')?.addEventListener('click', () => planDialog());
+  $$('[data-plan]').forEach(b => b.onclick = () => planDialog(+b.dataset.plan));
+  $$('[data-insp]').forEach(tr => tr.onclick = () => inspectionView(+tr.dataset.insp));
+  $$('[data-qci]').forEach(b => b.onclick = () => { const l = q.lots[+b.dataset.qci]; inspectDialog(l.product_id, l.lot); });
+  $$('[data-lotact]').forEach(b => b.onclick = () => { const l = q.lots[+b.dataset.lotact]; lotStatusDialog(l.product_id, l.sku, l.lot, b.dataset.st); });
+}
+
+function lotStatusDialog(pid, sku, lot, status, after) {
+  const title = { hold: 'Blloko lotin', released: 'Lësho lotin', rejected: 'Refuzo lotin' }[status];
+  const help = { hold: 'Loti nuk mund të dërgohet as të përdoret në prodhim derisa të lirohet. Mund të zhvendoset (p.sh. në karantinë).',
+                 released: 'Loti mund të dërgohet dhe të përdoret përsëri. Nëse dështoi në kontroll, shkruani pse lejohet (p.sh. lejim me devijim i pranuar nga klienti).',
+                 rejected: 'Loti nuk mund të dërgohet te klientët as të përdoret në prodhim. Mund të nxirret si skrap ose t\'i kthehet furnitorit.' }[status];
+  openDialog(`<form><h2>${title} · ${esc(lot)}</h2><p class="muted" style="margin:-6px 0 10px">${esc(sku)}. ${help}</p>
+    <div class="field"><label>Arsyeja${status === 'released' ? ' (opsionale)' : ''}</label><input name="reason" ${status === 'released' ? '' : 'required'} maxlength="300"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">${title}</button></div></form>`,
+    async v => { await api('/lots/status', { method: 'POST', body: { product_id: pid, lot, status, reason: v.reason } }); toast(`${lot}: ${QC_STATUS[status][1].toLowerCase()}`); after?.(); });
+}
+
+async function inspectDialog(presetPid, presetLot) {
+  const active = state.products.filter(p => p.active), cid = newId();
+  const preset = active.find(p => p.id === presetPid);
+  let plan = [];
+  const { form } = openDialog(`<form><h2>Kontroll i ri</h2>
+    <div class="field"><label>Artikulli</label><input name="product" list="qplist" required autocomplete="off" value="${preset ? esc(productLabel(preset)) : ''}" placeholder="Shkruani shifrën ose emërtimin">
+      <datalist id="qplist">${active.map(p => `<option value="${esc(productLabel(p))}">`).join('')}</datalist></div>
+    <div class="two"><div class="field"><label>Loti / numri i shkrirjes</label><input name="lot" list="qlots" required autocomplete="off" value="${esc(presetLot || '')}"><datalist id="qlots"></datalist></div>
+      <div class="field"><label>Faza</label><select name="stage">${Object.entries(STAGE_LABEL).map(([k, l]) => `<option value="${k}" ${k === 'final' ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+    <div id="qcrows"></div>
+    <div class="two"><div class="field"><label>Copë në mostër (opsionale)</label><input name="sample_size" type="number" min="1" step="1" inputmode="numeric"></div>
+      <div class="field"><label>Rezultati</label><select name="result"><option value="">Sipas matjeve</option><option value="pass">Kaloi</option><option value="fail">Dështoi</option></select></div></div>
+    <div class="field"><label>Shënim (opsional)</label><input name="note" maxlength="500"></div>
+    <div class="hint" id="qcverdict"></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj kontrollin</button></div></form>`,
+    async (v, f) => {
+      const p = findProduct(v.product);
+      if (!p) throw new Error('Zgjidhni artikullin nga lista');
+      const results = plan.map((r, i) => ({ ...r, value: f['qv_' + i]?.value ?? '', ok: f['qk_' + i] ? (f['qk_' + i].value === '' ? undefined : f['qk_' + i].value === '1') : undefined }));
+      const r = await api('/inspections', { method: 'POST', body: { product_id: p.id, lot: v.lot, stage: v.stage, results, result: v.result,
+                                                                     sample_size: v.sample_size, note: v.note, client_id: cid } });
+      toast(r.result === 'pass' ? `${r.number}: kaloi${r.lot_status === 'released' ? ' · loti u lëshua' : ''}` : `${r.number}: dështoi · loti ${v.lot} u bllokua`);
+    });
+  wideDialog();
+  const verdict = () => {
+    const bad = plan.filter((r, i) => { const x = form['qv_' + i]?.value; if (x == null || x === '') return form['qk_' + i]?.value === '0';
+      const n = +String(x).replace(',', '.'); return (r.spec_min != null && n < r.spec_min) || (r.spec_max != null && n > r.spec_max); });
+    plan.forEach((r, i) => form['qv_' + i]?.closest('tr').classList.toggle('bad', bad.includes(r)));
+    $('#qcverdict').innerHTML = bad.length ? `<span class="late">Jashtë tolerancës: ${bad.map(r => esc(r.characteristic)).join(', ')} – loti do të bllokohet</span>` : '';
+  };
+  let loaded;
+  const load = async () => {
+    const p = findProduct(form.product.value);
+    if ((p?.id ?? null) === loaded) return;         // same product: keep what was typed
+    loaded = p?.id ?? null;
+    plan = p ? await api('/inspection-plans/' + p.id) : [];
+    const detail = p ? await api('/stock/detail?product_id=' + p.id) : [];
+    $('#qlots').innerHTML = [...new Set(detail.filter(r => r.lot).map(r => r.lot))].map(l => `<option value="${esc(l)}">`).join('');
+    $('#qcrows').innerHTML = !p ? '' : plan.length ? `<table class="polines"><thead><tr><th>Karakteristika</th><th>Toleranca</th><th>Vlera</th><th></th></tr></thead><tbody>
+      ${plan.map((r, i) => `<tr><td><b>${esc(r.characteristic)}</b>${r.method ? `<div class="sub">${esc(r.method)}</div>` : ''}</td><td class="small">${specText(r)} ${esc(r.unit)}</td>
+        <td class="q">${r.spec_min == null && r.spec_max == null ? `<select name="qk_${i}" aria-label="${esc(r.characteristic)}"><option value="">—</option><option value="1">Në rregull</option><option value="0">Jo</option></select>`
+          : `<input name="qv_${i}" inputmode="decimal" autocomplete="off" aria-label="${esc(r.characteristic)}">`}</td><td></td></tr>`).join('')}</tbody></table>`
+      : `<p class="muted small">Ky artikull nuk ka plan kontrolli${canDecide() ? ' (krijohet te “Plani i kontrollit”)' : ''}. Zgjidhni rezultatin më poshtë.</p>`;
+    $$('#qcrows input, #qcrows select').forEach(x => x.addEventListener('input', verdict));
+  };
+  form.product.addEventListener('change', load);
+  if (preset) load();
+}
+
+async function inspectionView(id) {
+  const x = await api('/inspections/' + id), dlg = $('#dlg');
+  dlg.innerHTML = `<form method="dialog"><h2>${esc(x.number)} · ${esc(x.sku)}</h2>
+    <p style="margin:-6px 0 12px">${resultPill(x.result)} <span class="muted small">loti <button type="button" class="link" data-trace="${esc(x.lot)}">${esc(x.lot)}</button> · ${STAGE_LABEL[x.stage]}${x.sample_size ? ` · mostra ${x.sample_size} copë` : ''} · ${esc(x.created_by)}, ${esc(when(x.created_at))}</span></p>
+    ${x.results.length ? `<div class="panel tablewrap"><table class="cards"><thead><tr><th>Karakteristika</th><th>Toleranca</th><th class="num">Vlera</th><th></th></tr></thead><tbody>
+      ${x.results.map(r => `<tr><td><b>${esc(r.characteristic)}</b>${r.method ? `<div class="sub">${esc(r.method)}</div>` : ''}</td><td data-label="Toleranca" class="small">${specText(r)} ${esc(r.unit)}</td>
+        <td data-label="Vlera" class="num">${r.value != null ? fmt(r.value) + ' ' + esc(r.unit) : r.ok ? 'Në rregull' : 'Jo'}</td><td>${r.ok ? '<span class="pill ok">OK</span>' : '<span class="pill out">Jashtë</span>'}</td></tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">Pa matje (vetëm rezultati).</p>'}
+    ${x.note ? `<p>${esc(x.note)}</p>` : ''}
+    <div class="actions"><button class="btn primary">Mbyll</button></div></form>`;
+  wideDialog();
+  if (!dlg.open) dlg.showModal();
+}
+
+async function planDialog(pid) {
+  const active = state.products.filter(p => p.active);
+  const preset = state.products.find(p => p.id === pid);
+  const row = r => `<tr><td><input name="pc" value="${esc(r.characteristic || '')}" placeholder="p.sh. Diametri" aria-label="Karakteristika"></td>
+    <td class="q"><input name="pmin" value="${r.spec_min ?? ''}" inputmode="decimal" aria-label="Minimumi"></td><td class="q"><input name="pmax" value="${r.spec_max ?? ''}" inputmode="decimal" aria-label="Maksimumi"></td>
+    <td class="q"><input name="pu" value="${esc(r.unit || '')}" placeholder="mm" aria-label="Njësia"></td><td><input name="pm" value="${esc(r.method || '')}" placeholder="p.sh. Kaliper" aria-label="Metoda"></td></tr>`;
+  const { form } = openDialog(`<form><h2>Plani i kontrollit</h2>
+    <div class="field"><label>Artikulli</label><input name="product" list="pplist" required autocomplete="off" value="${preset ? esc(productLabel(preset)) : ''}">
+      <datalist id="pplist">${active.map(p => `<option value="${esc(productLabel(p))}">`).join('')}</datalist></div>
+    <p class="muted small">Lini min dhe max bosh për një kontroll vizual (në rregull / jo). Lini emrin bosh për ta hequr rreshtin.</p>
+    <table class="polines"><thead><tr><th>Karakteristika</th><th>Min</th><th>Max</th><th>Njësia</th><th>Metoda</th></tr></thead><tbody id="pbody">${row({})}</tbody></table>
+    <button type="button" class="btn" id="padd" style="margin-top:6px">${icon('plus')}Shto rresht</button>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj planin</button></div></form>`,
+    async (v, f) => {
+      const p = findProduct(v.product);
+      if (!p) throw new Error('Zgjidhni artikullin nga lista');
+      const items = $$('#pbody tr', f).map(tr => ({ characteristic: $('[name=pc]', tr).value, spec_min: $('[name=pmin]', tr).value, spec_max: $('[name=pmax]', tr).value,
+                                                   unit: $('[name=pu]', tr).value, method: $('[name=pm]', tr).value }));
+      const r = await api('/inspection-plans/' + p.id, { method: 'POST', body: { items } });
+      toast(`Plani u ruajt: ${r.length} ${r.length === 1 ? 'kontroll' : 'kontrolle'}`);
+    });
+  wideDialog();
+  $('#padd').onclick = () => $('#pbody').insertAdjacentHTML('beforeend', row({}));
+  const load = async () => {
+    const p = findProduct(form.product.value);
+    if (!p) return;
+    const plan = await api('/inspection-plans/' + p.id);
+    if (plan.length || !$$('#pbody input').some(i => i.value)) $('#pbody').innerHTML = (plan.length ? plan : [{}]).map(row).join('');   // rows typed for a new plan stay
+  };
+  form.product.addEventListener('change', load);
+  if (preset) load();
+}
+
+async function printCertificate(id) {
+  const w = window.open('', '_blank');
+  if (!w) { toast('Lejoni dritaret e reja (pop-up) për të printuar'); return; }
+  const dn = await api(`/deliveries/${id}/certificate`), c = dn.company, type = dn.suggested_type;
+  const lots = dn.lines.flatMap(l => l.lots.map(x => ({ l, x })));
+  const blocks = lots.map(({ l, x }) => `<section><h3>${esc(l.sku)} · ${esc(l.name)}${l.customer_part ? ` · kodi i klientit ${esc(l.customer_part)}` : ''}</h3>
+    <div class="meta"><div><b>Loti</b>${esc(x.lot || '—')}</div><div><b>Sasia</b>${fmt(x.qty)} ${esc(UNIT(l.unit))}</div>
+      <div><b>Materiali (shkrirja)</b>${x.heats.length ? x.heats.map(h => `${esc(h.lot)} (${esc(h.sku)})${h.certificates ? ' – cert. e furnitorit' : ''}`).join(', ') : '—'}</div>
+      <div><b>Kontrolli</b>${x.inspection ? `${esc(x.inspection.number)}, ${dmy(x.inspection.created_at)}` : '—'}</div></div>
+    ${x.inspection?.results.length ? `<table><thead><tr><th>Karakteristika</th><th>Metoda</th><th>Kërkesa</th><th class="n">Rezultati</th><th>Vlerësimi</th></tr></thead><tbody>
+      ${x.inspection.results.map(r => `<tr><td>${esc(r.characteristic)}</td><td>${esc(r.method || '')}</td><td>${specText(r)} ${esc(r.unit)}</td>
+        <td class="n">${r.value != null ? fmt(r.value) + ' ' + esc(r.unit) : r.ok ? 'OK' : 'Jo'}</td><td>${r.ok ? 'Në përputhje' : 'Jo në përputhje'}</td></tr>`).join('')}</tbody></table>`
+      : '<p class="muted">Pa rezultate matjesh specifike për këtë lot.</p>'}</section>`).join('');
+  w.document.write(`<!doctype html><html lang="sq"><head><meta charset="utf-8"><title>Certifikata ${esc(dn.number)}</title><style>
+    body{font:11.5px/1.45 system-ui,sans-serif;color:#111;margin:28px} h1{font-size:18px;margin:0} h3{font-size:12.5px;margin:18px 0 6px}
+    table{width:100%;border-collapse:collapse;margin-top:6px} th,td{border-bottom:1px solid #bbb;padding:4px;text-align:left} th{font-size:10px;text-transform:uppercase;color:#444} .n{text-align:right}
+    .top{display:flex;justify-content:space-between;gap:24px;align-items:flex-start} .box{border:1px solid #999;padding:8px 10px;min-width:230px} .muted{color:#555}
+    .meta{display:grid;grid-template-columns:repeat(4,auto);gap:4px 18px} .meta b{display:block;font-size:10px;color:#555;font-weight:500;text-transform:uppercase}
+    section{break-inside:avoid} .decl{margin-top:22px;border-top:1px solid #111;padding-top:8px} .sign{display:grid;grid-template-columns:1fr 1fr;gap:40px;margin-top:48px} .sign div{border-top:1px solid #111;padding-top:4px;text-align:center}
+    @media print{body{margin:12mm}}</style></head><body>
+    <div class="top"><div><h1>CERTIFIKATË KONTROLLI · EN 10204 ${type}</h1><div class="muted">${type === '3.1' ? 'Inspection certificate 3.1' : 'Test report 2.2'} · fletëdërgesa ${esc(dn.number)} · ${dmy(dn.created_at)}</div></div>
+      <div class="box"><b>${esc(c.company_name || '')}</b>${c.company_address ? '<br>' + esc(c.company_address) : ''}${c.company_nui ? '<br>NUI ' + esc(c.company_nui) : ''}</div></div>
+    <div class="box" style="margin-top:14px;display:inline-block"><span class="muted">Klienti</span><br><b>${esc(dn.customer)}</b>${dn.customer_ref ? `<br>Porosia e klientit ${esc(dn.customer_ref)}` : ''}${dn.so_number ? `<br>Porosia jonë ${esc(dn.so_number)}` : ''}</div>
+    ${blocks}
+    <p class="decl">Konfirmojmë se produktet e mësipërme janë në përputhje me kërkesat e porosisë.${type === '3.1' ? ' Rezultatet janë nga kontrolli specifik i loteve të dorëzuara.' : ' Rezultatet bazohen në kontrollin jo-specifik të prodhimit.'}</p>
+    <div class="sign"><div>Përfaqësuesi i kontrollit të cilësisë</div><div>Data dhe vula</div></div></body></html>`);
+  w.document.close(); w.focus(); setTimeout(() => printWin(w), 300);
 }
 
 /* ---------- purchase orders ---------- */
@@ -2152,7 +2336,11 @@ async function traceDialog(lot) {
   const qty = (v, u) => `${fmt(v)}<span class="unit">${esc(UNIT(u))}</span>`;
   dlg.innerHTML = `<form method="dialog"><h2>Gjurmimi i lotit · ${esc(t.lot)}</h2>
     ${t.products.length ? `<div class="panel tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th>Nga erdhi</th><th class="num">Pranuar</th><th class="num">Dalë</th><th>Ku shkoi</th><th>Ku është tani</th></tr></thead><tbody>
-      ${t.products.map(p => `<tr><td><div class="sku">${esc(p.sku)}</div><div class="sub">${esc(p.name)} · që nga ${dmy(p.first)}</div></td>
+      ${t.products.map((p, i) => `<tr><td><div class="sku">${esc(p.sku)} ${qcPill(p.qc?.status)}</div><div class="sub">${esc(p.name)} · që nga ${dmy(p.first)}</div>
+          ${p.qc && p.qc.status !== 'released' && p.qc.reason ? `<div class="sub">${esc(p.qc.reason)}</div>` : ''}
+          <div class="sub">${canInspect() ? `<button type="button" class="link" data-tqc="${i}">Kontrollo</button>` : ''}
+            ${p.qc?.status !== 'hold' && canInspect() ? ` · <button type="button" class="link" data-tst="${i}" data-st="hold">Blloko</button>` : ''}
+            ${p.qc && p.qc.status !== 'released' && canDecide() ? ` · <button type="button" class="link" data-tst="${i}" data-st="released">Lësho</button>` : ''}</div></td>
         <td data-label="Nga erdhi" class="small">${p.suppliers.map(esc).join('<br>') || '<span class="muted">pa porosi blerjeje</span>'}</td>
         <td data-label="Pranuar" class="num">${qty(p.received, p.unit)}</td><td data-label="Dalë" class="num">${qty(p.issued, p.unit)}</td>
         <td data-label="Ku shkoi" class="small">${p.customers.map(c => `${esc(c.name)}: ${fmt(c.qty)}`).join('<br>') || '—'}</td>
@@ -2162,6 +2350,8 @@ async function traceDialog(lot) {
         { number: t.made_from[0].number, sku: t.products[0]?.sku || '', qty: t.products[0]?.received || 0, unit: t.products[0]?.unit }, { lot: t.lot, qty: t.products[0]?.received || 0 }, false)}` : ''}
     ${t.used_in?.length ? `<h3 class="small" style="margin:14px 0 6px">U përdor në prodhim</h3><ul class="feed">${t.used_in.map(u => `<li><span class="k">${icon('factory')}</span><div><div class="sku">${esc(u.number)} → ${esc(u.sku)}</div>
         <div class="t">${u.status === 'done' ? `loti <button type="button" class="link" data-trace="${esc(u.lot)}">${esc(u.lot)}</button>, ${fmt(u.qty)} ${esc(UNIT(u.unit))}` : 'në punë'}</div></div><div></div></li>`).join('')}</ul>` : ''}
+    ${t.inspections?.length ? `<h3 class="small" style="margin:14px 0 6px">Kontrollet e cilësisë</h3><ul class="feed">${t.inspections.map(x => `<li><span class="k">${icon('shield')}</span><div>
+        <div><button type="button" class="link" data-tinsp="${x.id}">${esc(x.number)}</button> ${esc(x.sku)} · ${STAGE_LABEL[x.stage]}</div><div class="t">${esc(x.created_by)}, ${esc(when(x.created_at))}</div></div><div>${resultPill(x.result)}</div></li>`).join('')}</ul>` : ''}
     <h3 class="small" style="margin:14px 0 6px">Certifikatat dhe dokumentet (p.sh. EN 10204 3.1)</h3>
     ${t.files.length ? `<ul class="feed">${t.files.map(f => `<li><span class="k">${icon('doc')}</span><div><div><a href="/api/lots/files/${f.id}" target="_blank" rel="noopener">${esc(f.filename)}</a></div>
       <div class="t">${kb(f.size)}${f.sku ? ' · ' + esc(f.sku) : ''} · ${esc(f.uploaded_by)}, ${esc(when(f.created_at))}${f.note ? ' · ' + esc(f.note) : ''}</div></div>
@@ -2186,6 +2376,9 @@ async function traceDialog(lot) {
       toast('Dokumenti u ruajt'); traceDialog(t.lot);
     } catch (ex) { $('#certmsg').textContent = ex.message; e.target.disabled = false; }
   });
+  $$('[data-tqc]', dlg).forEach(b => b.onclick = () => inspectDialog(t.products[+b.dataset.tqc].id, t.lot));
+  $$('[data-tinsp]', dlg).forEach(b => b.onclick = () => inspectionView(+b.dataset.tinsp));
+  $$('[data-tst]', dlg).forEach(b => b.onclick = () => { const p = t.products[+b.dataset.tst]; lotStatusDialog(p.id, p.sku, t.lot, b.dataset.st); });
   $$('[data-delfile]', dlg).forEach(b => b.onclick = async () => {
     if (!confirm('Të fshihet ky dokument?')) return;
     try { await api('/lots/files/' + b.dataset.delfile, { method: 'DELETE', body: {} }); traceDialog(t.lot); } catch (ex) { toast(ex.message); }
@@ -2385,6 +2578,7 @@ async function viewSettings() {
     <section class="panel"><div class="ph"><h2>Kostot dhe çmimet</h2></div><form id="setcost">
       <div class="two"><div class="field"><label>Toleranca: shëno artikujt kur kostoja reale ose norma sot ndryshon mbi %</label><input name="cost_tolerance_pct" type="number" min="0" step="any" value="${esc(s.cost_tolerance_pct)}"></div>
         <div class="field"><label>Marzha e parazgjedhur për listat e çmimeve, %</label><input name="default_margin_pct" type="number" min="0" max="90" step="any" value="${esc(s.default_margin_pct)}"></div></div>
+      <div class="field row"><input type="checkbox" id="qchold" ${on('qc_hold_new_lots')}><label for="qchold">Cilësia: lotet e reja të artikujve me plan kontrolli bllokohen deri sa të kalojnë kontrollin</label></div>
       <div class="field row"><input type="checkbox" id="mlon" ${on('ml_forecast')}><label for="mlon">Riporositja përdor parashikimin e mësuar (ML) për artikujt me 20+ javë histori</label></div>
       <button class="btn primary">Ruaj</button></form></section>
     <section class="panel"><div class="ph"><h2>Shitjet dhe dokumentet</h2></div><form id="setsales">
@@ -2408,7 +2602,7 @@ async function viewSettings() {
   const save = async body => { try { await api('/admin/settings', { method: 'PUT', body }); toast('Cilësimet u ruajtën'); state.baseAt = 0; await loadBase(true); } catch (e) { toast(e.message); } };
   $('#setcount').onsubmit = e => { e.preventDefault(); const f = e.target; save({ blind_counts: $('#blind').checked, approval_value: f.approval_value.value, approval_pct: f.approval_pct.value }); };
   $('#setsales').onsubmit = e => { e.preventDefault(); save(Object.fromEntries(new FormData(e.target).entries())); };
-  $('#setcost').onsubmit = e => { e.preventDefault(); save({ cost_tolerance_pct: e.target.cost_tolerance_pct.value, default_margin_pct: e.target.default_margin_pct.value, ml_forecast: $('#mlon').checked }); };
+  $('#setcost').onsubmit = e => { e.preventDefault(); save({ cost_tolerance_pct: e.target.cost_tolerance_pct.value, default_margin_pct: e.target.default_margin_pct.value, ml_forecast: $('#mlon').checked, qc_hold_new_lots: $('#qchold').checked }); };
   $('#setnotify').onsubmit = e => { e.preventDefault(); save({ daily_alerts: $('#daily').checked, weekly_report: $('#weekly').checked, error_alerts: $('#erral').checked, alert_hour: e.target.alert_hour.value }); };
   const send = what => async e => {
     e.target.disabled = true;
@@ -3049,9 +3243,9 @@ async function productionDialog(id) {
 /* raw material lines: oldest heat first, filled up to what the order needs; the operator adjusts to what was really taken */
 function lotLines(o, fill) {
   let left = fill;
-  return o.material_lots.map((l, i) => { const take = Math.max(0, Math.min(l.qty, left)); left -= take;
-    return `<tr><td><b>${esc(l.lot || 'pa lot')}</b>${l.certificates ? ' <span class="tag" title="Ka certifikatë">3.1</span>' : ''}<div class="sub">${esc(l.location)} · ${fmt(l.qty)} ${esc(UNIT(o.material_unit))}${l.first_in ? ` · ${dmy(l.first_in)}` : ''}</div></td>
-      <td class="q"><input name="lq_${i}" type="number" min="0" step="any" inputmode="decimal" value="${take ? Math.round(take * 1000) / 1000 : ''}" aria-label="Sasia nga loti ${esc(l.lot)}"></td><td></td><td></td></tr>`; }).join('');
+  return o.material_lots.map((l, i) => { const blocked = qcBlocked(l), take = blocked ? 0 : Math.max(0, Math.min(l.qty, left)); left -= take;
+    return `<tr${blocked ? ' class="dim"' : ''}><td><b>${esc(l.lot || 'pa lot')}</b>${l.certificates ? ' <span class="tag" title="Ka certifikatë">3.1</span>' : ''} ${qcPill(l.qc)}<div class="sub">${esc(l.location)} · ${fmt(l.qty)} ${esc(UNIT(o.material_unit))}${l.first_in ? ` · ${dmy(l.first_in)}` : ''}</div></td>
+      <td class="q"><input name="lq_${i}" ${blocked ? 'disabled' : ''} type="number" min="0" step="any" inputmode="decimal" value="${take ? Math.round(take * 1000) / 1000 : ''}" aria-label="Sasia nga loti ${esc(l.lot)}"></td><td></td><td></td></tr>`; }).join('');
 }
 const lotPayload = (o, f) => o.material_lots.map((l, i) => ({ location_id: l.location_id, lot: l.lot, qty: f['lq_' + i]?.value })).filter(l => +l.qty > 0);
 function productionStartDialog(o) {
@@ -3105,7 +3299,7 @@ const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
   'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
   purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups, counting: viewCounting, 'an-customers': viewAnCustomers,
-  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, sales: viewSales, deliveries: viewDeliveries, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
+  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, quality: viewQuality, sales: viewSales, deliveries: viewDeliveries, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

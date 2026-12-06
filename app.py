@@ -624,6 +624,31 @@ def m009_sales(db):
     db.execute("CREATE INDEX IF NOT EXISTS ix_deliveries_open ON deliveries(invoiced_at)")
 
 
+def m010_quality(db):
+    """Lot quality: an inspection plan per product, inspections with the measured values, and the hold / release / reject
+    decision per lot (quarantine). A held lot cannot leave the warehouse; a rejected one cannot reach a customer or production."""
+    db.execute("""CREATE TABLE IF NOT EXISTS inspection_plans(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id INTEGER NOT NULL REFERENCES products(id), characteristic TEXT NOT NULL, spec_min REAL, spec_max REAL,
+        unit TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_plan_product ON inspection_plans(product_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS inspections(id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE,
+        product_id INTEGER NOT NULL REFERENCES products(id), lot TEXT NOT NULL COLLATE NOCASE,
+        stage TEXT NOT NULL CHECK(stage IN ('incoming','in_process','final')), result TEXT NOT NULL CHECK(result IN ('pass','fail')),
+        sample_size INTEGER, note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_insp_lot ON inspections(lot, product_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS inspection_results(id INTEGER PRIMARY KEY AUTOINCREMENT,
+        inspection_id INTEGER NOT NULL REFERENCES inspections(id), characteristic TEXT NOT NULL, spec_min REAL, spec_max REAL,
+        unit TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', value REAL, ok INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_insp_results ON inspection_results(inspection_id)")
+    db.execute("""CREATE TABLE IF NOT EXISTS lot_status(product_id INTEGER NOT NULL REFERENCES products(id),
+        lot TEXT NOT NULL COLLATE NOCASE, status TEXT NOT NULL CHECK(status IN ('hold','released','rejected')),
+        source TEXT NOT NULL DEFAULT 'manual', reason TEXT NOT NULL DEFAULT '', inspection_id INTEGER REFERENCES inspections(id),
+        updated_by TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        PRIMARY KEY(product_id, lot))""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_lot_status ON lot_status(status)")
+
+
 MIGRATIONS = [
     (1, "base schema", m001_base_schema, True),
     (2, "engineer role", m002_engineer_role, False),
@@ -634,6 +659,7 @@ MIGRATIONS = [
     (7, "running stock totals", m007_stock_balances, True),
     (8, "production orders", m008_production_orders, True),
     (9, "sales orders and delivery notes", m009_sales, True),
+    (10, "lot quality: inspections and holds", m010_quality, True),
 ]
 
 
@@ -753,6 +779,7 @@ SETTING_DEFAULTS = {
     "company_vat_no": "",       # VAT number
     "company_address": "",
     "company_phone": "",
+    "qc_hold_new_lots": "0",    # a new lot of a product with an inspection plan waits on hold until it passes inspection
 }
 TEXT_SETTINGS = ("company_name", "company_nui", "company_vat_no", "company_address", "company_phone")
 VAT_RATES = (0, 8, 18)          # Kosovo
@@ -881,8 +908,40 @@ def available(db, product_id, location_id, lot=""):
     return min(have, balance(db, product_id, location_id, lot)) if lot else have
 
 
+def lot_state(db, product_id, lot):
+    if not lot:
+        return None
+    return db.execute("SELECT * FROM lot_status WHERE product_id=? AND lot=?", (product_id, lot)).fetchone()
+
+
+def check_lot_usable(db, product_id, lot, use):
+    """A lot on hold cannot be issued at all (it may still be moved between locations, e.g. to the quarantine shelf).
+    A rejected lot can still be scrapped or sent back to the supplier, but not delivered or used in production."""
+    st = lot_state(db, product_id, lot)
+    if not st:
+        return
+    if st["status"] == "hold":
+        why = f" ({st['reason']})" if st["reason"] else ""
+        raise ApiError(f"Loti {lot} është i bllokuar nga cilësia{why}. E liron admini ose inxhinieri te Cilësia.")
+    if st["status"] == "rejected" and use:
+        raise ApiError(f"Loti {lot} është refuzuar nga cilësia - nuk mund të dërgohet te klienti ose të përdoret në prodhim.")
+
+
+def hold_new_lot(db, product_id, lot, operator):
+    """With the setting on, a new lot of a product that has an inspection plan waits on hold until it passes inspection."""
+    if not lot or get_setting(db, "qc_hold_new_lots") != "1" or lot_state(db, product_id, lot):
+        return
+    if db.execute("SELECT 1 FROM inspection_plans WHERE product_id=? LIMIT 1", (product_id,)).fetchone():
+        db.execute("INSERT INTO lot_status(product_id, lot, status, source, reason, updated_by) VALUES (?,?,'hold','receipt',?,?)",
+                   (product_id, lot, "Në pritje të kontrollit", operator or "system"))
+
+
 def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None,
                     unit_cost=None, customer=None, po_line_id=None, production_id=None, so_line_id=None, delivery_id=None):
+    if kind == "OUT" and qty < 0 and lot:
+        check_lot_usable(db, product_id, lot, bool(customer or so_line_id or production_id))
+    if kind == "IN" and qty > 0 and reference != "OPENING":
+        hold_new_lot(db, product_id, lot, operator)
     cur = db.execute(
         """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id,
                                  unit_cost, customer_id, po_line_id, production_id, so_line_id, delivery_id)
@@ -2326,7 +2385,8 @@ def so_dict(db, so_id):
                 """SELECT b.location_id, lo.name AS location, b.lot, ROUND(b.qty, 3) AS qty,
                           (SELECT MIN(created_at) FROM movements m WHERE m.product_id=b.product_id AND m.location_id=b.location_id
                                                                    AND m.lot=b.lot AND m.qty > 0) AS first_in,
-                          (SELECT COUNT(*) FROM lot_files f WHERE f.lot = b.lot AND b.lot != '') AS certificates
+                          (SELECT COUNT(*) FROM lot_files f WHERE f.lot = b.lot AND b.lot != '') AS certificates,
+                          (SELECT status FROM lot_status s WHERE s.product_id=b.product_id AND s.lot=b.lot AND b.lot != '') AS qc
                    FROM stock_balances b JOIN locations lo ON lo.id=b.location_id
                    WHERE b.product_id=? AND b.qty > 0.0005 ORDER BY first_in, b.lot""", (l["product_id"],))]
     deliveries = [dict(r) for r in db.execute(
@@ -3144,7 +3204,8 @@ def get_production(oid):
     d["material_lots"] = [dict(r) for r in db.execute(
         """SELECT b.location_id, l.name AS location, b.lot, ROUND(b.qty, 3) AS qty,
                   (SELECT MIN(created_at) FROM movements m WHERE m.product_id=b.product_id AND m.location_id=b.location_id AND m.lot=b.lot AND m.qty > 0) AS first_in,
-                  (SELECT COUNT(*) FROM lot_files f WHERE f.lot = b.lot) AS certificates
+                  (SELECT COUNT(*) FROM lot_files f WHERE f.lot = b.lot) AS certificates,
+                  (SELECT status FROM lot_status s WHERE s.product_id=b.product_id AND s.lot=b.lot AND b.lot != '') AS qc
            FROM stock_balances b JOIN locations l ON l.id=b.location_id
            WHERE b.product_id=? AND b.qty > 0.0005 ORDER BY first_in, b.lot""", (row["material_id"],))] if row["material_id"] else []
     return jsonify(d)
@@ -3337,6 +3398,11 @@ def today_list():                       # not cached as a whole: it differs per 
                               g.user["username"]), "norma tuajat të refuzuara, për t'i rishikuar", "costing", "urgent")
         add("no_norm", one("SELECT COUNT(*) FROM products WHERE active=1 AND norm_id IS NULL AND material_id IS NOT NULL"),
             "artikuj të prodhuar pa normë të miratuar", "costing")
+    if role in ("admin", "engineer", "staff"):
+        held = one("""SELECT COUNT(*) FROM lot_status s WHERE s.status='hold'
+                      AND (SELECT SUM(b.qty) FROM stock_balances b WHERE b.product_id=s.product_id AND b.lot=s.lot) > 0.0005""")
+        add("lots_held", held, "lote të bllokuara nga cilësia", "quality", "todo" if role == "staff" else "urgent",
+            "Kontrolloni dhe lironi ose refuzoni" if role != "staff" else "Mos i dërgoni dhe mos i përdorni")
     order = {"urgent": 0, "todo": 1, "info": 2}
     items.sort(key=lambda i: order[i["severity"]])
     return jsonify(role=role, items=items)
@@ -3452,6 +3518,257 @@ def stocktake_plan():
                    {"A": COUNT_EVERY["A"], "B": COUNT_EVERY["B"], "C": COUNT_EVERY["C"], "other": COUNT_EVERY[None]})
 
 
+# ---------------------------------------------------------------- lot quality: inspection plans, inspections, holds
+STAGES = ("incoming", "in_process", "final")
+LOT_DECISIONS = ("hold", "released", "rejected")
+
+
+def plan_rows(db, pid):
+    return [dict(r) for r in db.execute("""SELECT id, characteristic, spec_min, spec_max, unit, method FROM inspection_plans
+                                           WHERE product_id=? ORDER BY position, id""", (pid,))]
+
+
+def spec_fields(it, i):
+    name = text(it, "characteristic")[:80]
+    lo = num(it.get("spec_min"), f"{name or 'Rreshti ' + str(i)}: min", required=False, places=4)
+    hi = num(it.get("spec_max"), f"{name or 'Rreshti ' + str(i)}: max", required=False, places=4)
+    if lo is not None and hi is not None and lo > hi:
+        raise ApiError(f"{name}: minimumi është më i madh se maksimumi")
+    return name, lo, hi, text(it, "unit")[:20], text(it, "method")[:80]
+
+
+def product_exists(db, pid):
+    p = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        raise ApiError("Artikulli nuk u gjet", 404)
+    return p
+
+
+@app.get("/api/inspection-plans/<int:pid>")
+def get_inspection_plan(pid):
+    db = get_db()
+    product_exists(db, pid)
+    return jsonify(plan_rows(db, pid))
+
+
+@app.post("/api/inspection-plans/<int:pid>")
+def save_inspection_plan(pid):
+    """Admin and engineer: replace what is checked on this product. Body: items [{characteristic, spec_min, spec_max, unit, method}]."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    items = d.get("items") if isinstance(d.get("items"), list) else []
+    rows = []
+    for i, it in enumerate(items, start=1):
+        if isinstance(it, dict) and text(it, "characteristic"):
+            rows.append(spec_fields(it, i))
+    if len(rows) > 60:
+        raise ApiError("Së shumti 60 karakteristika për artikull")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        p = product_exists(db, pid)
+        before = len(plan_rows(db, pid))
+        db.execute("DELETE FROM inspection_plans WHERE product_id=?", (pid,))
+        db.executemany("""INSERT INTO inspection_plans(product_id, characteristic, spec_min, spec_max, unit, method, position)
+                          VALUES (?,?,?,?,?,?,?)""", [(pid, *r, n) for n, r in enumerate(rows)])
+        audit(db, "inspection_plan", pid, "update", p["sku"], checks=[before, len(rows)])
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(plan_rows(db, pid))
+
+
+def set_lot_state(db, pid, lot, status, source, reason, inspection_id=None):
+    db.execute("""INSERT INTO lot_status(product_id, lot, status, source, reason, inspection_id, updated_by) VALUES (?,?,?,?,?,?,?)
+                  ON CONFLICT(product_id, lot) DO UPDATE SET status=excluded.status, source=excluded.source, reason=excluded.reason,
+                  inspection_id=excluded.inspection_id, updated_by=excluded.updated_by, updated_at=datetime('now','localtime')""",
+               (pid, lot, status, source, reason[:300], inspection_id, g.user["username"]))
+
+
+def inspection_dict(db, iid):
+    i = db.execute("""SELECT i.*, p.sku, p.name AS product, p.unit FROM inspections i JOIN products p ON p.id=i.product_id
+                      WHERE i.id=?""", (iid,)).fetchone()
+    if not i:
+        raise ApiError("Kontrolli nuk u gjet", 404)
+    res = [dict(r) for r in db.execute("""SELECT characteristic, spec_min, spec_max, unit, method, value, ok FROM inspection_results
+                                          WHERE inspection_id=? ORDER BY id""", (iid,))]
+    for r in res:
+        r["ok"] = bool(r["ok"])
+    return {**dict(i), "results": res}
+
+
+@app.post("/api/inspections")
+def create_inspection():
+    """Staff, engineer and admin record a check of a lot. Body: product_id, lot, stage (incoming / in_process / final),
+    results [{characteristic, spec_min, spec_max, unit, method, value | ok}], result (pass / fail; needed when nothing is
+    measured, and 'fail' always wins), sample_size, note, client_id. A failed check puts the lot on hold; a pass releases a lot
+    that was only waiting for its check."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        p = product_exists(db, d.get("product_id"))
+        lot = text(d, "lot")[:60]
+        if not lot:
+            raise ApiError("Shkruani lotin që kontrollohet")
+        stage = text(d, "stage") or "final"
+        if stage not in STAGES:
+            raise ApiError("Faza e kontrollit është e pavlefshme")
+        results = []
+        for i, it in enumerate(d.get("results") if isinstance(d.get("results"), list) else [], start=1):
+            if not isinstance(it, dict) or not text(it, "characteristic"):
+                continue
+            name, lo, hi, unit, method = spec_fields(it, i)
+            value = num(it.get("value"), name, required=False, places=4)
+            if value is not None:
+                ok = (lo is None or value >= lo - 1e-9) and (hi is None or value <= hi + 1e-9)
+            elif it.get("ok") in (True, False):
+                ok = it["ok"]
+            else:
+                continue                       # not measured
+            results.append((name, lo, hi, unit, method, value, int(ok)))
+        asked = text(d, "result")
+        if asked not in ("", "pass", "fail"):
+            raise ApiError("Rezultati duhet të jetë 'pass' ose 'fail'")
+        if results:
+            result = "fail" if asked == "fail" or not all(r[6] for r in results) else "pass"
+        elif asked:
+            result = asked
+        else:
+            raise ApiError("Shkruani matjet ose zgjidhni rezultatin")
+        sample = num(d.get("sample_size"), "Mostra", 1, required=False, places=0)
+        number = next_number(db, "inspections", "QC")
+        cur = db.execute("""INSERT INTO inspections(number, product_id, lot, stage, result, sample_size, note, created_by)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                         (number, p["id"], lot, stage, result, int(sample) if sample else None, text(d, "note")[:500], g.user["username"]))
+        iid = cur.lastrowid
+        db.executemany("""INSERT INTO inspection_results(inspection_id, characteristic, spec_min, spec_max, unit, method, value, ok)
+                          VALUES (?,?,?,?,?,?,?,?)""", [(iid, *r) for r in results])
+        st = lot_state(db, p["id"], lot)
+        if result == "fail" and not (st and st["status"] == "rejected"):
+            bad = ", ".join(r[0] for r in results if not r[6])
+            set_lot_state(db, p["id"], lot, "hold", "inspection", f"{number} dështoi" + (f": {bad}" if bad else ""), iid)
+        elif result == "pass" and st and st["status"] == "hold" and st["source"] == "receipt":
+            set_lot_state(db, p["id"], lot, "released", "inspection", f"{number} kaloi", iid)
+        audit(db, "inspection", iid, "create", f"{number} {p['sku']} {lot}", result=result, stage=stage)
+        st = lot_state(db, p["id"], lot)
+        resp = remember(db, key, 201, {"id": iid, "number": number, "result": result, "lot_status": st["status"] if st else None})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+@app.get("/api/inspections")
+def list_inspections():
+    db = get_db()
+    where, args = [], []
+    if request.args.get("lot"):
+        where.append("i.lot = ?")
+        args.append(request.args["lot"].strip())
+    if request.args.get("product_id"):
+        where.append("i.product_id = ?")
+        args.append(request.args["product_id"])
+    rows = db.execute(f"""SELECT i.id, i.number, i.product_id, p.sku, p.name AS product, i.lot, i.stage, i.result, i.created_by, i.created_at,
+                                 (SELECT COUNT(*) FROM inspection_results r WHERE r.inspection_id=i.id) AS checks,
+                                 (SELECT COUNT(*) FROM inspection_results r WHERE r.inspection_id=i.id AND r.ok=0) AS failed
+                          FROM inspections i JOIN products p ON p.id=i.product_id
+                          {"WHERE " + " AND ".join(where) if where else ""} ORDER BY i.id DESC LIMIT 300""", args)
+    return jsonify([dict(r) for r in rows])
+
+
+@app.get("/api/inspections/<int:iid>")
+def get_inspection(iid):
+    return jsonify(inspection_dict(get_db(), iid))
+
+
+@app.post("/api/lots/status")
+def change_lot_status():
+    """Put a lot on hold (staff, engineer, admin), or release or reject it (engineer, admin).
+    Body: product_id, lot, status (hold / released / rejected), reason (needed for hold and reject)."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    status, reason = text(d, "status"), text(d, "reason")[:300]
+    if status not in LOT_DECISIONS:
+        raise ApiError("Statusi i lotit është i pavlefshëm")
+    if status != "hold" and g.user["role"] not in ("admin", "engineer"):
+        raise ApiError("Lotin e liron ose e refuzon vetëm admini ose inxhinieri", 403)
+    if status != "released" and not reason:
+        raise ApiError("Shkruani arsyen")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        p = product_exists(db, d.get("product_id"))
+        lot = text(d, "lot")[:60]
+        if not lot:
+            raise ApiError("Shkruani lotin")
+        st = lot_state(db, p["id"], lot)
+        if not st and status == "released":
+            raise ApiError("Ky lot nuk është i bllokuar")
+        set_lot_state(db, p["id"], lot, status, "manual", reason)
+        audit(db, "lot", p["id"], status, f"{p['sku']} {lot}", reason=reason, before=st["status"] if st else None)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(product_id=p["id"], lot=lot, status=status)
+
+
+@app.get("/api/quality")
+def quality_overview():
+    """The quality page: lots on hold or rejected that still have stock, recent inspections, and products with a plan."""
+    db = get_db()
+    lots = [dict(r) for r in db.execute(
+        """SELECT s.product_id, p.sku, p.name, p.unit, s.lot, s.status, s.source, s.reason, s.updated_by, s.updated_at,
+                  (SELECT ROUND(SUM(b.qty), 3) FROM stock_balances b WHERE b.product_id=s.product_id AND b.lot=s.lot) AS on_hand,
+                  (SELECT GROUP_CONCAT(l.name, ', ') FROM stock_balances b JOIN locations l ON l.id=b.location_id
+                   WHERE b.product_id=s.product_id AND b.lot=s.lot AND b.qty > 0.0005) AS locations
+           FROM lot_status s JOIN products p ON p.id=s.product_id
+           WHERE s.status IN ('hold','rejected') ORDER BY s.status DESC, s.updated_at DESC""")]
+    lots = [l for l in lots if l["status"] == "hold" or (l["on_hand"] or 0) > 0.0005]
+    plans = [dict(r) for r in db.execute(
+        """SELECT p.id, p.sku, p.name, COUNT(ip.id) AS checks FROM inspection_plans ip JOIN products p ON p.id=ip.product_id
+           GROUP BY p.id ORDER BY p.sku""")]
+    return jsonify(lots=lots, inspections=list_inspections().get_json()[:100], plans=plans,
+                   hold_new_lots=get_setting(db, "qc_hold_new_lots") == "1")
+
+
+@app.get("/api/deliveries/<int:did>/certificate")
+def delivery_certificate(did):
+    """Inspection certificate for a delivery (EN 10204): per delivered lot, the latest passed check with its measured values
+    and, for parts made here, the steel heats they were made from. Type 3.1 when every lot has measured results, else 2.2."""
+    db = get_db()
+    dn = delivery_dict(db, did)
+    measured_all = True
+    for l in dn["lines"]:
+        for x in l["lots"]:
+            x["inspection"], x["heats"], x["qc"] = None, [], None
+            if not x["lot"]:
+                measured_all = False
+                continue
+            st = lot_state(db, l["product_id"], x["lot"])
+            x["qc"] = st["status"] if st else None
+            row = db.execute("""SELECT id FROM inspections WHERE product_id=? AND lot=? AND result='pass'
+                                ORDER BY stage='final' DESC, id DESC LIMIT 1""", (l["product_id"], x["lot"])).fetchone()
+            if row:
+                x["inspection"] = inspection_dict(db, row["id"])
+            if not (x["inspection"] and x["inspection"]["results"]):
+                measured_all = False
+            x["heats"] = [dict(r) for r in db.execute(
+                """SELECT DISTINCT m.lot, p.sku, p.name, (SELECT COUNT(*) FROM lot_files f WHERE f.lot = m.lot) AS certificates
+                   FROM movements m JOIN production_orders o ON o.id=m.production_id JOIN products p ON p.id=m.product_id
+                   WHERE m.product_id=o.material_id AND m.lot != '' AND m.kind='OUT'
+                     AND m.production_id IN (SELECT production_id FROM movements WHERE product_id=? AND lot=? AND kind='IN'
+                                             AND production_id IS NOT NULL)""", (l["product_id"], x["lot"]))]
+    dn["suggested_type"] = "3.1" if measured_all and dn["lines"] else "2.2"
+    return jsonify(dn)
+
+
 # ---------------------------------------------------------------- lot traceability and certificates
 FILE_TYPES = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
 MAX_FILE = 10 * 1024 * 1024
@@ -3503,7 +3820,14 @@ def trace_lot():
     used_in = [dict(r) for r in db.execute(
         """SELECT o.number, p.sku, o.lot, o.produced_qty AS qty, p.unit, o.status FROM production_orders o JOIN products p ON p.id=o.product_id
            WHERE o.id IN (SELECT production_id FROM movements WHERE lot = ? COLLATE NOCASE AND kind='OUT' AND production_id IS NOT NULL)""", (lot,))]
-    return jsonify(lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files, made_from=made_from, used_in=used_in)
+    for p in out:
+        st = lot_state(db, p["id"], lot)
+        p["qc"] = {k: st[k] for k in ("status", "source", "reason", "updated_by", "updated_at")} if st else None
+    inspections = [dict(r) for r in db.execute(
+        """SELECT i.id, i.number, i.stage, i.result, i.created_by, i.created_at, p.sku, i.product_id FROM inspections i
+           JOIN products p ON p.id=i.product_id WHERE i.lot = ? ORDER BY i.id DESC""", (lot,))]
+    return jsonify(lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files, made_from=made_from,
+                   used_in=used_in, inspections=inspections)
 
 
 @app.post("/api/lots/files")
@@ -3577,7 +3901,7 @@ def update_settings():
     for k, v in d.items():
         if k not in SETTING_DEFAULTS:
             raise ApiError(f"Cilësim i panjohur: {k}")
-        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts", "ml_forecast"):
+        if k in ("blind_counts", "daily_alerts", "weekly_report", "error_alerts", "ml_forecast", "qc_hold_new_lots"):
             v = "1" if v in (True, 1, "1", "true") else "0"
         elif k in TEXT_SETTINGS:
             v = str(v if v is not None else "").strip()

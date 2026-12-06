@@ -37,7 +37,8 @@ MAX_FAILS, LOCK_SECONDS = 5, 300
 SESSION_DAYS = 7
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
 STAFF_RECEIVE_RE = re.compile(r"^/api/(purchase-orders/\d+/receive|sales-orders/\d+/deliver|production/\d+/(start|finish)|movements/\d+/undo)$")  # staff: receive, run production, undo own booking
-ENGINEER_POST = ("/api/costing/preview", "/api/costing/norms", "/api/costing/prices")  # engineers propose, admins approve
+ENGINEER_POST = ("/api/costing/preview", "/api/costing/norms", "/api/costing/prices", "/api/inspections", "/api/lots/status")  # engineers propose, admins approve; quality
+ENGINEER_POST_RE = re.compile(r"^/api/inspection-plans/\d+$")  # what is checked on a product
 ON_RAILWAY = any(k.startswith("RAILWAY_") for k in os.environ)
 
 _fails = {}  # (ip, username) -> [failed count, locked until]
@@ -64,8 +65,8 @@ def allowed(role, method, path):
     if method in ("GET", "HEAD"):
         return True
     if role == "engineer":
-        return method == "POST" and path in ENGINEER_POST
-    return role == "staff" and method == "POST" and (path in ("/api/movements", "/api/lots/files") or bool(STAFF_RECEIVE_RE.match(path)))
+        return method == "POST" and (path in ENGINEER_POST or bool(ENGINEER_POST_RE.match(path)))
+    return role == "staff" and method == "POST" and (path in ("/api/movements", "/api/lots/files", "/api/inspections", "/api/lots/status") or bool(STAFF_RECEIVE_RE.match(path)))
 
 
 def _secret_key(connect):

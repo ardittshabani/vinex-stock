@@ -4,6 +4,17 @@ Web app for tracking stock of fasteners and raw material. Use it on a PC, or hos
 
 ## Run it on a Windows PC
 
+### Easiest: VinexStock.exe (no Python needed)
+
+1. Download **VinexStock.exe** from the newest release: *Releases* on the GitHub page of this repository (`releases/latest/download/VinexStock.exe`). Every merge into `main` builds a new one on Windows and checks that it starts.
+2. Make a folder, e.g. `C:\VinexStock`, put the .exe in it and double-click it. Windows may show *"Windows protected your PC"* because the file is not signed: click **More info → Run anyway** (once).
+3. A console window opens and the browser opens the app. On the first start the window shows the admin password (see step 3 below). Keep the window open while the app is used; close it to stop.
+4. `stock.db` and the `backups` folder are created **next to the .exe**. To update: close the window, replace `VinexStock.exe` with the new one, start it again; the data stays.
+
+Phones and other PCs on the factory network: start it with `VinexStock.exe --lan` (e.g. a shortcut with `--lan` added to *Target*); the window shows the address to open, e.g. `http://192.168.1.20:5000`. Allow it when the Windows firewall asks. Other options: `--port 5050`, `--no-browser`. To start it with Windows, put a shortcut in `shell:startup`.
+
+### With Python (run.bat)
+
 1. Install Python 3.10+ from python.org (tick "Add Python to PATH").
 2. Double-click `run.bat`. It installs Flask, opens http://localhost:5000 and keeps a console window open.
 3. **First sign-in:** on the very first start the console prints a box with the admin username (`admin`) and a random password. Sign in with it, then use **Password** (top right) to set your own.

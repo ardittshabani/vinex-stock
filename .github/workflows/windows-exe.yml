@@ -1,0 +1,82 @@
+name: Windows exe
+
+# Builds VinexStock.exe on Windows, starts it and checks that it serves the app.
+# Pull requests: the .exe is kept as a downloadable artifact of the run.
+# main: it is also published as a release, so the newest one is always at
+#   https://github.com/<owner>/<repo>/releases/latest/download/VinexStock.exe
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: exe-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build VinexStock.exe
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller==6.11.1 waitress==3.0.2 pillow
+      - name: Build
+        run: pyinstaller --noconfirm VinexStock.spec
+      - name: Start the exe and check it
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force try | Out-Null
+          Copy-Item dist/VinexStock.exe try/
+          $env:VINEX_ADMIN_PASSWORD = "ci-check-pass-1"
+          $p = Start-Process -FilePath try/VinexStock.exe -ArgumentList "--no-browser","--port","5077" -PassThru -WorkingDirectory try -RedirectStandardOutput try/out.txt
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try { if ((Invoke-WebRequest http://127.0.0.1:5077/healthz -UseBasicParsing).StatusCode -eq 200) { $ok = $true; break } } catch {}
+            Start-Sleep -Seconds 1
+          }
+          Get-Content try/out.txt
+          if (-not $ok) { throw "VinexStock.exe did not answer" }
+          $page = Invoke-WebRequest http://127.0.0.1:5077/ -UseBasicParsing
+          if ($page.Content -notmatch "Vinex Stock") { throw "the app page was not served" }
+          $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+          $body = '{"username":"admin","password":"ci-check-pass-1"}'
+          Invoke-WebRequest http://127.0.0.1:5077/api/login -Method Post -Body $body -ContentType "application/json" -WebSession $s -UseBasicParsing | Out-Null
+          $d = Invoke-RestMethod http://127.0.0.1:5077/api/dashboard -WebSession $s
+          Write-Host "signed in, dashboard ok: $($d.products) products"
+          if (-not (Test-Path try/stock.db)) { throw "stock.db was not created next to the exe" }
+          Stop-Process -Id $p.Id -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VinexStock-windows
+          path: dist/VinexStock.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: VinexStock-windows
+      - name: Release VinexStock.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v1.0.${{ github.run_number }}"
+          gh release create "$tag" VinexStock.exe --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "Vinex Stock $tag for Windows" \
+            --notes "Download VinexStock.exe, put it in its own folder (e.g. C:\\VinexStock) and double-click it. The database stock.db and its backups are created in that folder. To update, close the window, replace VinexStock.exe and start it again - the data stays. Built from ${{ github.sha }}."

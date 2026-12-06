@@ -14,6 +14,7 @@ import queue
 import re
 import sqlite3
 import statistics
+import sys
 import threading
 import time
 import uuid
@@ -33,6 +34,12 @@ import prodata
 import xlsx
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # Windows .exe (PyInstaller, see vinex_desktop.py): the web files are unpacked to a temp folder,
+    # the database and backups stay next to VinexStock.exe so they survive updates of the .exe
+    RESOURCES, BASE = getattr(sys, "_MEIPASS", BASE), os.path.dirname(sys.executable)
+else:
+    RESOURCES = BASE
 DB_PATH = os.environ.get("VINEX_STOCK_DB", os.path.join(BASE, "stock.db"))
 
 SCHEMA = """
@@ -271,7 +278,7 @@ CREATE TABLE IF NOT EXISTS pending_counts(      -- large stocktake losses by sta
 CREATE INDEX IF NOT EXISTS ix_po_lines_product ON po_lines(product_id);
 """
 
-app = Flask(__name__, static_folder=os.path.join(BASE, "static"), static_url_path="/static")
+app = Flask(__name__, static_folder=os.path.join(RESOURCES, "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024     # certificates are sent as base64 inside JSON (10 MB file limit)
 
 

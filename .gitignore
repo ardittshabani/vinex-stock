@@ -5,3 +5,5 @@ stock.db-*
 .venv/
 backups/
 *.seed.lock
+build/
+dist/

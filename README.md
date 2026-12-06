@@ -4,14 +4,22 @@ Web app for tracking stock of fasteners and raw material. Use it on a PC, or hos
 
 ## Run it on a Windows PC
 
-### Easiest: VinexStock.exe (no Python needed)
+### Easiest: the Windows app (no Python needed)
 
-1. Download **VinexStock.exe** from the newest release: *Releases* on the GitHub page of this repository (`releases/latest/download/VinexStock.exe`). Every merge into `main` builds a new one on Windows and checks that it starts.
-2. Make a folder, e.g. `C:\VinexStock`, put the .exe in it and double-click it. Windows may show *"Windows protected your PC"* because the file is not signed: click **More info → Run anyway** (once).
-3. A console window opens and the browser opens the app. On the first start the window shows the admin password (see step 3 below). Keep the window open while the app is used; close it to stop.
-4. `stock.db` and the `backups` folder are created **next to the .exe**. To update: close the window, replace `VinexStock.exe` with the new one, start it again; the data stays.
+1. Download **VinexStock-Setup.exe** from the newest release: *Releases* on the GitHub page of this repository (`releases/latest/download/VinexStock-Setup.exe`). Every merge into `main` builds it on Windows and checks that it installs, starts and uninstalls.
+2. Double-click it. Windows may show *"Windows protected your PC"* because the file is not signed: click **More info → Run anyway** (once). No administrator rights are needed. Options in the installer: a desktop icon, *start with Windows*, and *phones and other PCs on the factory network can open it*.
+3. Open **Vinex Stock** from the Start menu or the desktop. The app opens in **its own window** (Microsoft Edge in app mode, which every Windows 10 / 11 has: no tabs or address bar, its own taskbar icon). On the very first start a message shows the admin username and password: write them down, sign in and change the password.
+4. A **Vinex Stock icon by the clock** (notification area) keeps the app running after the window is closed, so phones keep working. Click it to open the window again; right-click it for:
+   - **Adresa për telefonat** – copies the address phones open, e.g. `http://192.168.1.20:5000`
+   - **Telefonat dhe PC-të e tjera mund të lidhen** – on / off (the app restarts; allow it when the Windows firewall asks)
+   - **Nis me Windows** – start in the background when Windows starts
+   - **Hap dosjen e të dhënave** – where `stock.db`, `backups` and `vinex.log` are
+   - **Mbyll Vinex Stock** – stops it (phones then cannot connect)
+5. Data lives in `%LOCALAPPDATA%\VinexStock` (stock.db, backups, the log). **Updating:** run the newer Setup; the data stays. Uninstalling (Settings → Apps) keeps the data too.
 
-Phones and other PCs on the factory network: start it with `VinexStock.exe --lan` (e.g. a shortcut with `--lan` added to *Target*); the window shows the address to open, e.g. `http://192.168.1.20:5000`. Allow it when the Windows firewall asks. Other options: `--port 5050`, `--no-browser`. To start it with Windows, put a shortcut in `shell:startup`.
+Starting it again from the Start menu while it runs just opens the window. Options for a shortcut's *Target*: `--port 5050`, `--lan`, `--no-browser`.
+
+**Portable version:** `VinexStock.exe` from the same release runs without installing: put it in a folder, e.g. `C:\VinexStock`, and double-click it; the data is kept **next to the .exe**. Moving from the portable version to the installed app: close both, copy `stock.db` (and `backups`) from the portable folder into `%LOCALAPPDATA%\VinexStock`, then start the installed app.
 
 ### With Python (run.bat)
 
@@ -131,6 +139,8 @@ Quantities are never edited directly: each is the sum of an append-only movement
 | `seed_demo.py` | Demo data |
 | `test_app.py` | `python -m unittest test_app -v` |
 | `Procfile` | Start command for Railway |
+| `vinex_desktop.py` | The Windows app: starts the server, opens the app window, tray icon menu |
+| `VinexStock.spec`, `installer/` | PyInstaller recipe for VinexStock.exe; Inno Setup script and icon for VinexStock-Setup.exe |
 | `static/vendor/` | html5-qrcode (Apache-2.0) for scanning, loaded only when you tap Scan; qrcode-generator (MIT) and JsBarcode Code 128 (MIT) for labels; IBM Plex Sans (OFL) |
 
 ## Language

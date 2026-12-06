@@ -7,3 +7,6 @@ backups/
 *.seed.lock
 build/
 dist/
+ios/VinexStock.xcodeproj/
+ios/VinexStock/Info.plist
+ios/build/

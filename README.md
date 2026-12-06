@@ -25,6 +25,10 @@ Other devices on the same Wi-Fi/LAN: start with `set VINEX_HOST=0.0.0.0` and ope
 
 **HTTPS on the factory network** (phone cameras only scan on https): the simplest way is [Tailscale](https://tailscale.com) (free for small teams). Install it on the PC and on the phones, turn on HTTPS in the Tailscale admin page, then run `tailscale serve --bg 5000` on the PC. Phones open `https://<pc-name>.<tailnet>.ts.net` with a valid certificate. Alternatively set `VINEX_TLS_CERT` and `VINEX_TLS_KEY` to a certificate and key the phones trust.
 
+## iPhone / iPad app
+
+`ios/` holds a native iOS app around the web app: it remembers the server address, scans barcodes with the camera (also on a plain-http server on the factory network), prints with AirPrint and saves downloads through the share sheet. GitHub builds it and runs it in the iPhone simulator on every change. Installing it on real iPhones needs an Apple Developer account; see `ios/README.md`. Without the app, Safari → Share → *Add to Home Screen* on an https address installs the web app too.
+
 ## Run it on Railway
 
 1. Connect the GitHub repo to a Railway service. The `Procfile` starts it with gunicorn.

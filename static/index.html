@@ -545,15 +545,20 @@ const KIND_LABEL = { IN:'Pranim', OUT:'Dalje', ADJUST:'Inventarizim', TRANSFER_I
 const ROLE_LABEL = { admin:'Administrator', staff:'Magazinier', engineer:'Inxhinier', viewer:'Vetëm lexim' };
 
 /* ---------- shell ---------- */
+/* inside the iPhone app (ios/): native scanner, AirPrint and the server address live in the app */
+const IOS_APP = name => window.webkit?.messageHandlers?.[name];
+function printWin(w) { if (IOS_APP('vinexPrint')) IOS_APP('vinexPrint').postMessage('popup'); else w.print(); }
+function changeServer() { IOS_APP('vinexServer')?.postMessage(''); }
 function renderWho() {
   const u = state.user;
-  const items = `<button class="m-pw">${icon('key')}Ndrysho fjalëkalimin</button><button class="m-out">${icon('out')}Çkyçu</button>`;
+  const items = `<button class="m-pw">${icon('key')}Ndrysho fjalëkalimin</button>${IOS_APP('vinexServer') ? `<button class="m-srv">${icon('moves')}Ndrysho serverin</button>` : ''}<button class="m-out">${icon('out')}Çkyçu</button>`;
   $('#whoami').innerHTML = u ? `<details class="dd"><summary class="who" aria-label="Llogaria"><span class="avatar">${esc(u.username[0].toUpperCase())}</span>
       <span class="nm"><b>${esc(u.username)}</b> <span class="r">${ROLE_LABEL[u.role] || esc(u.role)}</span></span></summary>
       <div class="menu"><div class="who-l">I kyçur si ${esc(u.username)}</div>${items}</div></details>` : '';
   renderStatus();
   $$('.m-pw').forEach(b => b.onclick = passwordDialog);
   $$('.m-out').forEach(b => b.onclick = signOut);
+  $$('.m-srv').forEach(b => b.onclick = changeServer);
 }
 async function signOut() { try { await api('/logout', { method: 'POST', body: {} }); } catch {} showLogin(); }
 function showLogin(msg) {
@@ -564,7 +569,8 @@ function showLogin(msg) {
     <div class="err" ${msg ? '' : 'hidden'}>${esc(msg || '')}</div>
     <div class="field"><label for="lu">Emri i përdoruesit</label><input id="lu" name="username" autocomplete="username" autocapitalize="none" required autofocus></div>
     <div class="field"><label for="lp">Fjalëkalimi</label><input id="lp" name="password" type="password" autocomplete="current-password" required></div>
-    <button class="btn dark">Kyçu</button></div></form><p class="credit login-credit">${CREDIT}</p>`;
+    <button class="btn dark">Kyçu</button>${IOS_APP('vinexServer') ? '<button type="button" class="btn" id="lsrv">Ndrysho serverin</button>' : ''}</div></form><p class="credit login-credit">${CREDIT}</p>`;
+  $('#lsrv', el)?.addEventListener('click', changeServer);
   const form = $('form', el);
   form.onsubmit = async e => {
     e.preventDefault();
@@ -1319,6 +1325,9 @@ function loadScanner() {
 }
 function scanCode() {   // resolves with the scanned text, or null when cancelled / unavailable
   return new Promise(async resolve => {
+    if (IOS_APP('vinexScan')) {           // iPhone app: the native camera scanner (works on http too), answers with the text or null
+      try { const v = await IOS_APP('vinexScan').postMessage({}); return resolve(v ? String(v).trim() : null); } catch { return resolve(null); }
+    }
     try { await loadScanner(); } catch (e) { toast(e.message); return resolve(null); }
     const dlg = $('#scan'), msg = $('#scanmsg');
     let scanner, finished = false;
@@ -1839,7 +1848,7 @@ function printPO(po) {
     <table><thead><tr><th>Shifra</th><th>Artikulli</th><th class="n">Sasia</th><th>Njësia</th><th class="n">Çmimi</th><th class="n">Vlera</th></tr></thead><tbody>
     ${po.lines.map(l => `<tr><td>${esc(l.sku)}</td><td>${esc(l.name)}</td><td class="n">${fmt(l.qty)}</td><td>${esc(UNIT(l.unit))}</td><td class="n">${l.unit_cost != null ? money(l.unit_cost) : ''}</td><td class="n">${l.unit_cost != null ? money(l.qty * l.unit_cost) : ''}</td></tr>`).join('')}
     </tbody></table>${po.value ? `<p style="text-align:right"><b>Gjithsej ${money(po.value)}</b></p>` : ''}${po.note ? `<p>${esc(po.note)}</p>` : ''}</body></html>`);
-  w.document.close(); w.focus(); w.print();
+  w.document.close(); w.focus(); printWin(w);
 }
 
 /* ---------- suppliers ---------- */
@@ -2036,7 +2045,7 @@ async function printLabels(items, format, copies = 1, kind = 'barcode') {
     ${page} @media screen{body{background:#ddd;gap:2px;padding:8px}.l{background:#fff}}</style></head><body>
     ${all.map(label).join('')}
     </body></html>`);
-  w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+  w.document.close(); w.focus(); setTimeout(() => printWin(w), 300);
 }
 function productLabelsPicker() {
   const list = state.products.filter(p => p.active);
@@ -2525,7 +2534,7 @@ async function printCatalog(list, opts, cols, group, landscape) {
     <div class="meta">Vinex Fasteners · ${sqDate(new Date(), 'dmy')} · ${list.length} artikuj${filters ? ' · ' + esc(filters) : ''}${has('stock') || has('locs') ? ' · stoku në momentin e printimit' : ''}</div>
     <table><thead><tr>${head.map(([k, l]) => `<th class="${num.has(k) ? 'n' : ''}">${l}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>
     </body></html>`);
-  w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+  w.document.close(); w.focus(); setTimeout(() => printWin(w), 300);
 }
 
 /* ---------- tables: every table a page draws gets sorting, hidden empty columns, a toolbar (filter, columns,

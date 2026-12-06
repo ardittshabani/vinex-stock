@@ -1,9 +1,10 @@
 name: Windows exe
 
-# Builds VinexStock.exe on Windows, starts it and checks that it serves the app.
-# Pull requests: the .exe is kept as a downloadable artifact of the run.
+# Builds VinexStock.exe (windowed, tray) and the installer VinexStock-Setup.exe on Windows, then checks the
+# portable exe, a silent install, the installed app and the uninstall.
+# Pull requests: both files are kept as a downloadable artifact of the run.
 # main: it is also published as a release, so the newest one is always at
-#   https://github.com/<owner>/<repo>/releases/latest/download/VinexStock.exe
+#   https://github.com/<owner>/<repo>/releases/latest/download/VinexStock-Setup.exe
 
 on:
   pull_request:
@@ -29,22 +30,22 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt pyinstaller==6.11.1 waitress==3.0.2 pillow
+      - run: pip install -r requirements.txt pyinstaller==6.11.1 waitress==3.0.2 pillow pystray==0.19.5
       - name: Build
         run: pyinstaller --noconfirm VinexStock.spec
-      - name: Start the exe and check it
+      - name: Start the portable exe and check it
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force try | Out-Null
           Copy-Item dist/VinexStock.exe try/
           $env:VINEX_ADMIN_PASSWORD = "ci-check-pass-1"
-          $p = Start-Process -FilePath try/VinexStock.exe -ArgumentList "--no-browser","--port","5077" -PassThru -WorkingDirectory try -RedirectStandardOutput try/out.txt
+          $p = Start-Process -FilePath try/VinexStock.exe -ArgumentList "--no-browser","--port","5077" -PassThru -WorkingDirectory try
           $ok = $false
           for ($i = 0; $i -lt 60; $i++) {
             try { if ((Invoke-WebRequest http://127.0.0.1:5077/healthz -UseBasicParsing).StatusCode -eq 200) { $ok = $true; break } } catch {}
             Start-Sleep -Seconds 1
           }
-          Get-Content try/out.txt
+          if (Test-Path try/vinex.log) { Get-Content try/vinex.log }
           if (-not $ok) { throw "VinexStock.exe did not answer" }
           $page = Invoke-WebRequest http://127.0.0.1:5077/ -UseBasicParsing
           if ($page.Content -notmatch "Vinex Stock") { throw "the app page was not served" }
@@ -53,12 +54,55 @@ jobs:
           Invoke-WebRequest http://127.0.0.1:5077/api/login -Method Post -Body $body -ContentType "application/json" -WebSession $s -UseBasicParsing | Out-Null
           $d = Invoke-RestMethod http://127.0.0.1:5077/api/dashboard -WebSession $s
           Write-Host "signed in, dashboard ok: $($d.products) products"
-          if (-not (Test-Path try/stock.db)) { throw "stock.db was not created next to the exe" }
+          if (-not (Test-Path try/stock.db)) { throw "stock.db was not created next to the portable exe" }
+          # started a second time (Start menu again): it must not start a second server, just exit
+          $q = Start-Process -FilePath try/VinexStock.exe -ArgumentList "--no-browser","--port","5077" -PassThru -WorkingDirectory try
+          if (-not $q.WaitForExit(20000)) { throw "the second start did not exit" }
+          if (-not $p.HasExited) { Write-Host "first copy still running: ok" } else { throw "the first copy stopped" }
           Stop-Process -Id $p.Id -Force
+      - name: Build the Setup program
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y | Out-Null
+          $v = "1.0.${{ github.run_number }}"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" installer\VinexStock.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-Item dist/VinexStock-Setup.exe | Format-List Name, Length
+      - name: Install, start, uninstall
+        shell: pwsh
+        run: |
+          $env:VINEX_ADMIN_PASSWORD = "ci-check-pass-1"
+          $inst = Start-Process dist/VinexStock-Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/CURRENTUSER","/TASKS=desktopicon,lan","/LOG=setup.log" -PassThru -Wait
+          if ($inst.ExitCode -ne 0) { Get-Content setup.log; throw "setup failed: $($inst.ExitCode)" }
+          $app = Join-Path $env:LOCALAPPDATA "Programs\Vinex Stock\VinexStock.exe"
+          if (-not (Test-Path $app)) { Get-Content setup.log; throw "not installed at $app" }
+          $menu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Vinex Stock.lnk"
+          if (-not (Test-Path $menu)) { throw "no Start menu shortcut" }
+          $data = Join-Path $env:LOCALAPPDATA "VinexStock"
+          if ((Get-Content "$data\desktop.json" -Raw) -notmatch '"lan": true') { throw "the network option was not saved" }
+          $p = Start-Process -FilePath $app -ArgumentList "--no-browser","--port","5078" -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try { if ((Invoke-WebRequest http://127.0.0.1:5078/healthz -UseBasicParsing).StatusCode -eq 200) { $ok = $true; break } } catch {}
+            Start-Sleep -Seconds 1
+          }
+          if (Test-Path "$data\vinex.log") { Get-Content "$data\vinex.log" }
+          if (-not $ok) { throw "the installed app did not answer" }
+          if (-not (Test-Path "$data\stock.db")) { throw "stock.db is not in $data" }
+          if ((Get-Content "$data\vinex.log" -Raw) -notmatch "Network:") { throw "the network option was not used" }
+          Stop-Process -Id $p.Id -Force
+          Start-Sleep -Seconds 2
+          $un = Start-Process (Join-Path $env:LOCALAPPDATA "Programs\Vinex Stock\unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -PassThru -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path $app) { throw "the uninstaller left the program" }
+          if (-not (Test-Path "$data\stock.db")) { throw "the uninstaller removed the data" }
+          Write-Host "install / start / uninstall ok, data kept"
       - uses: actions/upload-artifact@v4
         with:
           name: VinexStock-windows
-          path: dist/VinexStock.exe
+          path: |
+            dist/VinexStock.exe
+            dist/VinexStock-Setup.exe
           if-no-files-found: error
 
   release:
@@ -77,6 +121,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="v1.0.${{ github.run_number }}"
-          gh release create "$tag" VinexStock.exe --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+          gh release create "$tag" VinexStock-Setup.exe VinexStock.exe --repo "${{ github.repository }}" --target "${{ github.sha }}" \
             --title "Vinex Stock $tag for Windows" \
-            --notes "Download VinexStock.exe, put it in its own folder (e.g. C:\\VinexStock) and double-click it. The database stock.db and its backups are created in that folder. To update, close the window, replace VinexStock.exe and start it again - the data stays. Built from ${{ github.sha }}."
+            --notes "VinexStock-Setup.exe: the installer (recommended). Double-click it, then open Vinex Stock from the Start menu or the desktop. The app opens in its own window and keeps running by the clock (tray) for phones; data is kept in %LOCALAPPDATA%\\VinexStock and survives updates and uninstalling. To update, run the newer Setup. VinexStock.exe: the portable version (data next to the .exe). Built from ${{ github.sha }}."

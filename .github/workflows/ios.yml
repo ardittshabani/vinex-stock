@@ -63,6 +63,7 @@ jobs:
           xcrun simctl launch "$udid" com.vinexfasteners.stock -serverURL http://127.0.0.1:5000
           for i in $(seq 1 30); do grep -q '"GET / HTTP' $RUNNER_TEMP/server.log && break; sleep 1; done
           sleep 6; xcrun simctl io "$udid" screenshot shots/2-login.png
+          echo "--- page log:"; xcrun simctl spawn "$udid" log show --last 10m --style compact --predicate 'eventMessage CONTAINS "VinexJS"' | tail -20 || true
           echo "--- requests from the app:"; grep -E '"GET (/|/static|/api)' $RUNNER_TEMP/server.log | head -20
           grep -q '"GET / HTTP/1.1" 200' $RUNNER_TEMP/server.log || { echo "the app did not load the web app"; exit 1; }
           grep -q 'GET /static/' $RUNNER_TEMP/server.log || grep -q 'GET /api/' $RUNNER_TEMP/server.log || { echo "the page did not run"; exit 1; }

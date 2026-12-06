@@ -35,6 +35,19 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         content.addScriptMessageHandler(bridge, contentWorld: .page, name: "vinexScan")
         content.add(bridge, name: "vinexPrint")
         content.add(bridge, name: "vinexServer")
+        content.add(bridge, name: "vinexLog")
+        // page errors go to the device log ("VinexJS ..."), read by the simulator check in CI
+        content.addUserScript(WKUserScript(source: """
+            (function () {
+              const log = m => { try { window.webkit.messageHandlers.vinexLog.postMessage(String(m)); } catch (e) {} };
+              window.addEventListener('error', e => log('error: ' + e.message + ' at ' + e.filename + ':' + e.lineno));
+              window.addEventListener('unhandledrejection', e => log('rejection: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason)));
+              window.addEventListener('load', () => setTimeout(() => {
+                const login = document.getElementById('login'), view = document.getElementById('view');
+                log('loaded: sign-in shown=' + !!(login && !login.hidden) + ', page=' + ((view && view.innerText) || '').slice(0, 80).replace(/\\s+/g, ' '));
+              }, 3000));
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let config = WKWebViewConfiguration()
         config.userContentController = content
         config.allowsInlineMediaPlayback = true
@@ -42,6 +55,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.websiteDataStore = .default()          // the sign-in cookie survives restarts
 
         webView = WKWebView(frame: .zero, configuration: config)
+        #if DEBUG
+        if #available(iOS 16.4, *) { webView.isInspectable = true }   // Safari -> Develop on a Mac
+        #endif
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = false
@@ -308,6 +324,7 @@ private final class Bridge: NSObject, WKScriptMessageHandler, WKScriptMessageHan
         switch message.name {
         case "vinexPrint": owner?.print(from: message.webView, body: message.body)
         case "vinexServer": owner?.changeServer()
+        case "vinexLog": NSLog("VinexJS %@", String(describing: message.body))
         default: break
         }
     }

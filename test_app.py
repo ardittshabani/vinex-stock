@@ -1219,8 +1219,8 @@ class CostingTests(unittest.TestCase):
 
     def setUp(self):
         db = stock.connect()
-        for t in ("requests", "lot_status", "inspection_results", "inspections", "inspection_plans", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
-                  "movements", "sc_returns", "sc_lines", "subcontract_orders", "complaints", "deliveries", "so_lines", "sales_orders", "customers", "po_lines", "purchase_orders", "products", "locations", "suppliers", "operations", "audit"):
+        for t in ("requests", "routing_steps", "routings", "work_centers", "lot_status", "inspection_results", "inspections", "inspection_plans", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "sc_returns", "sc_lines", "subcontract_orders", "complaints", "deliveries", "so_lines", "sales_orders", "production_orders", "customers", "po_lines", "purchase_orders", "products", "locations", "suppliers", "operations", "audit"):
             db.execute(f"DELETE FROM {t}")
         db.execute("DELETE FROM users WHERE username != 'admin'")
         db.close()

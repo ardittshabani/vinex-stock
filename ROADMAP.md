@@ -26,13 +26,13 @@ Built one at a time. Each item lands on the Insights page unless noted.
 - [x] **UX**: role-based *Sot* list on the home page, undo after booking, scan sound/buzz/flash, 44 px phone targets, WCAG AA contrast and labels
 
 - [x] **Sales orders and delivery notes** (Kosovo): orders with VAT and customer part codes, reserved stock, lot-by-lot delivery from the phone, printed fletëdërgesë, CSV of uninvoiced deliveries for Pro-Data
+- [x] **Routings and machine load**: ordered steps per product (operation, machine, setup minutes, units per hour), cost per operation, hours per 1,000 handed to the norm; work centers with weekly hours, load by week from open production orders with due dates, overload in *Sot*
+- [x] **Customer complaints (8D)** linked to lots: reach of the problem (other customers, stock, heats, sibling lots, steel supplier), lot hold, returned goods, printable 8D report; **supplier ratings** from on-time orders, incoming inspections and complaints
 - [x] **Subcontracting**: lots sent to the plater / heat treater stay ours at their location, come back as the same or a plated product under the same lot, weight check, processing cost added, losses written off; trace and certificate show the step
 - [x] **Lot quality**: inspection plans per product, measured inspections, lot hold / release / reject enforced on every issue, optional hold of new lots until inspected, EN 10204 2.2 / 3.1 certificate per delivery
 
 ## Next
-- [ ] **Customer complaints** linked to lots (8D), and supplier ratings from incoming inspections
 - [ ] **Pro-Data link**: send delivered lines straight to Pro-Data for invoicing once its API / import format is known (today: CSV)
-- [ ] **Routings**: operations per product with machine times, to plan capacity and cost per operation
 - [ ] **Pack sizes with their own barcodes** (box of 500, pallet) so one scan books a full box
 - [ ] **Count differences with a reason** (damage, wrong item, not booked) and sales-order reservation
 - [ ] **Seasonal forecast**: add yearly seasonality (Holt-Winters) once there are two years of history

@@ -36,9 +36,9 @@ MIN_PASSWORD, MAX_PASSWORD = 8, 128
 MAX_FAILS, LOCK_SECONDS = 5, 300
 SESSION_DAYS = 7
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
-STAFF_RECEIVE_RE = re.compile(r"^/api/(purchase-orders/\d+/receive|sales-orders/\d+/deliver|subcontracts/\d+/receive|production/\d+/(start|finish)|movements/\d+/undo)$")  # staff: receive, run production, undo own booking
+STAFF_RECEIVE_RE = re.compile(r"^/api/(purchase-orders/\d+/receive|sales-orders/\d+/deliver|subcontracts/\d+/receive|complaints/\d+/return|production/\d+/(start|finish)|movements/\d+/undo)$")  # staff: receive, run production, undo own booking
 ENGINEER_POST = ("/api/costing/preview", "/api/costing/norms", "/api/costing/prices", "/api/inspections", "/api/lots/status")  # engineers propose, admins approve; quality
-ENGINEER_POST_RE = re.compile(r"^/api/inspection-plans/\d+$")  # what is checked on a product
+ENGINEER_POST_RE = re.compile(r"^/api/(inspection-plans/\d+|complaints|complaints/\d+/(update|status)|routings/\d+)$")  # what is checked on a product
 ON_RAILWAY = any(k.startswith("RAILWAY_") for k in os.environ)
 
 _fails = {}  # (ip, username) -> [failed count, locked until]

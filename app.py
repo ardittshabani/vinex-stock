@@ -674,6 +674,42 @@ def m011_subcontracting(db):
     db.execute("CREATE INDEX IF NOT EXISTS ix_mov_sc_line ON movements(sc_line_id) WHERE sc_line_id IS NOT NULL")
 
 
+def m012_complaints(db):
+    """Customer complaints worked through the 8D steps, linked to the lot (and through it to the heats and the supplier)."""
+    db.execute("""CREATE TABLE IF NOT EXISTS complaints(id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE,
+        customer_id INTEGER NOT NULL REFERENCES customers(id), product_id INTEGER NOT NULL REFERENCES products(id),
+        lot TEXT NOT NULL DEFAULT '' COLLATE NOCASE, delivery_id INTEGER REFERENCES deliveries(id), customer_ref TEXT NOT NULL DEFAULT '',
+        qty REAL, defect TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'major' CHECK(severity IN ('minor','major','critical')),
+        status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed','rejected')), due_date TEXT,
+        d1_team TEXT NOT NULL DEFAULT '', d2_problem TEXT NOT NULL DEFAULT '', d3_containment TEXT NOT NULL DEFAULT '',
+        d4_root_cause TEXT NOT NULL DEFAULT '', d5_action TEXT NOT NULL DEFAULT '', d6_verification TEXT NOT NULL DEFAULT '',
+        d7_prevention TEXT NOT NULL DEFAULT '', d8_closure TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+        closed_by TEXT, closed_at TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_complaints_status ON complaints(status)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_complaints_lot ON complaints(lot)")
+    if not migrations.has_column(db, "movements", "complaint_id"):
+        db.execute("ALTER TABLE movements ADD COLUMN complaint_id INTEGER REFERENCES complaints(id)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_mov_complaint ON movements(complaint_id) WHERE complaint_id IS NOT NULL")
+
+
+def m013_routings(db):
+    """Work centers (machines, lines) with their weekly hours; routings: the ordered operations that make a product,
+    each with its machine, setup time and units per hour; due dates on production orders for the load plan."""
+    db.execute("""CREATE TABLE IF NOT EXISTS work_centers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        hours_per_week REAL NOT NULL DEFAULT 40, note TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS routings(product_id INTEGER PRIMARY KEY REFERENCES products(id), batch_qty REAL,
+        note TEXT NOT NULL DEFAULT '', updated_by TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS routing_steps(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products(id),
+        position INTEGER NOT NULL, operation_id INTEGER NOT NULL REFERENCES operations(id), work_center_id INTEGER REFERENCES work_centers(id),
+        setup_min REAL NOT NULL DEFAULT 0, per_hour REAL, note TEXT NOT NULL DEFAULT '')""")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_routing_product ON routing_steps(product_id, position)")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_routing_wc ON routing_steps(work_center_id)")
+    if not migrations.has_column(db, "production_orders", "due_date"):
+        db.execute("ALTER TABLE production_orders ADD COLUMN due_date TEXT")
+
+
 MIGRATIONS = [
     (1, "base schema", m001_base_schema, True),
     (2, "engineer role", m002_engineer_role, False),
@@ -686,6 +722,8 @@ MIGRATIONS = [
     (9, "sales orders and delivery notes", m009_sales, True),
     (10, "lot quality: inspections and holds", m010_quality, True),
     (11, "subcontracting", m011_subcontracting, True),
+    (12, "customer complaints (8D)", m012_complaints, True),
+    (13, "routings, work centers, production due dates", m013_routings, True),
 ]
 
 
@@ -965,17 +1003,17 @@ def hold_new_lot(db, product_id, lot, operator):
 
 def insert_movement(db, product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id=None,
                     unit_cost=None, customer=None, po_line_id=None, production_id=None, so_line_id=None, delivery_id=None,
-                    sc_line_id=None, qc_check=True):
+                    sc_line_id=None, qc_check=True, complaint_id=None):
     if kind == "OUT" and qty < 0 and lot and qc_check:
         check_lot_usable(db, product_id, lot, bool(customer or so_line_id or production_id))
     if kind == "IN" and qty > 0 and reference != "OPENING":
         hold_new_lot(db, product_id, lot, operator)
     cur = db.execute(
         """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id,
-                                 unit_cost, customer_id, po_line_id, production_id, so_line_id, delivery_id, sc_line_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 unit_cost, customer_id, po_line_id, production_id, so_line_id, delivery_id, sc_line_id, complaint_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (product_id, location_id, kind, qty, lot, reference, note, operator, transfer_id, unit_cost, customer, po_line_id,
-         production_id, so_line_id, delivery_id, sc_line_id),
+         production_id, so_line_id, delivery_id, sc_line_id, complaint_id),
     )
     if has_request_context():                  # remembered for "Zhbëj" (undo); scripts such as seed_demo run without a request
         g.booked = getattr(g, "booked", []) + [cur.lastrowid]
@@ -1616,10 +1654,11 @@ def book_reversal(db, mid, reason):
             note = f"Reversal of #{r['id']}" + (f": {reason}" if reason else "")
             cur = db.execute(
                 """INSERT INTO movements(product_id, location_id, kind, qty, lot, reference, note, operator, reversal_of, po_line_id,
-                                         unit_cost, customer_id, so_line_id, delivery_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                         unit_cost, customer_id, so_line_id, delivery_id, complaint_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (r["product_id"], r["location_id"], REVERSE_KIND[r["kind"]], -r["qty"], r["lot"], r["reference"], note,
-                 g.user["username"], r["id"], r["po_line_id"], r["unit_cost"], r["customer_id"], r["so_line_id"], r["delivery_id"]),
+                 g.user["username"], r["id"], r["po_line_id"], r["unit_cost"], r["customer_id"], r["so_line_id"], r["delivery_id"],
+                 r["complaint_id"]),
             )
             new_ids.append(cur.lastrowid)
         for r in legs:  # taking stock back out must not push the location or the lot below zero
@@ -3238,6 +3277,8 @@ def get_production(oid):
                   (SELECT status FROM lot_status s WHERE s.product_id=b.product_id AND s.lot=b.lot AND b.lot != '') AS qc
            FROM stock_balances b JOIN locations l ON l.id=b.location_id
            WHERE b.product_id=? AND b.qty > 0.0005 ORDER BY first_in, b.lot""", (row["material_id"],))] if row["material_id"] else []
+    d["routing"] = [{"operation": s["operation"], "work_center": s["work_center"], "setup_min": s["setup_min"], "per_hour": s["per_hour"],
+                     "note": s["note"], "hours": round(step_hours(s, row["qty"]), 2)} for s in routing_steps(db, row["product_id"])]
     return jsonify(d)
 
 
@@ -3260,8 +3301,9 @@ def create_production():
         year = date.today().year
         last = db.execute("SELECT number FROM production_orders WHERE number LIKE ? ORDER BY id DESC LIMIT 1", (f"PR-{year}-%",)).fetchone()
         number = f"PR-{year}-{(int(last['number'].rsplit('-', 1)[1]) + 1) if last else 1:04d}"
-        cur = db.execute("""INSERT INTO production_orders(number, product_id, qty, material_id, material_planned, note, created_by, lot)
-                            VALUES (?,?,?,?,?,?,?,?)""", (number, p["id"], qty, mat, planned, text(d, "note"), g.user["username"], number))
+        due = date_or_none(d, "due_date", "Data e përfundimit")
+        cur = db.execute("""INSERT INTO production_orders(number, product_id, qty, material_id, material_planned, note, created_by, lot, due_date)
+                            VALUES (?,?,?,?,?,?,?,?,?)""", (number, p["id"], qty, mat, planned, text(d, "note"), g.user["username"], number, due))
         audit(db, "production", cur.lastrowid, "create", number, product=p["sku"], qty=qty)
         resp = remember(db, key, 201, {"id": cur.lastrowid, "number": number})
         db.execute("COMMIT")
@@ -3375,6 +3417,252 @@ def cancel_production(oid):
     return jsonify(ok=True)
 
 
+# ---------------------------------------------------------------- routings: the steps that make a product, and machine load
+# A routing lists, in order, the operations a product goes through (cutting, heading, thread rolling, heat treatment...),
+# each on a work center (a machine or line) with its setup time and how many units it makes per hour. From that:
+#   - hours per 1,000 for each step, valued at the operation's rate: the cost per operation, and the "operations" of the norm
+#   - the hours each open production order needs on each machine, by week, against the hours the machine has
+def date_or_none(d, key, label):
+    v = text(d, key)
+    if v:
+        try:
+            date.fromisoformat(v)
+        except ValueError:
+            raise ApiError(f"{label} duhet të jetë si 2026-01-31")
+    return v or None
+
+
+@app.get("/api/work-centers")
+def list_work_centers():
+    return jsonify([dict(r) for r in get_db().execute(
+        """SELECT w.*, (SELECT COUNT(DISTINCT product_id) FROM routing_steps s WHERE s.work_center_id=w.id) AS products
+           FROM work_centers w ORDER BY w.active DESC, w.name""")])
+
+
+def work_center_fields(d):
+    f = {"name": text(d, "name", required=True), "hours_per_week": num(d.get("hours_per_week"), "Orë në javë", 0, places=2),
+         "note": text(d, "note"), "active": 0 if d.get("active") is False else 1}
+    if f["hours_per_week"] > 168:
+        raise ApiError("Një javë ka 168 orë")
+    return f
+
+
+@app.post("/api/work-centers")
+def create_work_center():
+    """Admin: add a machine or line, with the hours it works in a normal week (shifts x hours x days)."""
+    f, db = work_center_fields(request.get_json(force=True) or {}), get_db()
+    try:
+        cur = db.execute("INSERT INTO work_centers(name, hours_per_week, note, active) VALUES (:name,:hours_per_week,:note,:active)", f)
+    except sqlite3.IntegrityError:
+        raise ApiError(f"Makina '{f['name']}' ekziston", 409)
+    audit(db, "work_center", cur.lastrowid, "create", f["name"], hours_per_week=f["hours_per_week"])
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.post("/api/work-centers/<int:wid>")
+def update_work_center(wid):
+    f, db = work_center_fields(request.get_json(force=True) or {}), get_db()
+    before = db.execute("SELECT * FROM work_centers WHERE id=?", (wid,)).fetchone()
+    if not before:
+        raise ApiError("Makina nuk u gjet", 404)
+    try:
+        db.execute("UPDATE work_centers SET name=:name, hours_per_week=:hours_per_week, note=:note, active=:active WHERE id=:id", {**f, "id": wid})
+    except sqlite3.IntegrityError:
+        raise ApiError(f"Makina '{f['name']}' ekziston", 409)
+    changes = diff(dict(before), f, ("name", "hours_per_week", "note", "active"))
+    if changes:
+        audit(db, "work_center", wid, "update", f["name"], **changes)
+    return jsonify(ok=True)
+
+
+def step_hours(step, qty):
+    """Hours a step takes for qty units: setup once, then the run."""
+    run = qty / step["per_hour"] if step["per_hour"] else 0
+    return (step["setup_min"] or 0) / 60 + run
+
+
+def routing_steps(db, pid):
+    return [dict(r) for r in db.execute(
+        """SELECT s.*, o.name AS operation, o.charge, o.rate, w.name AS work_center, w.active AS wc_active
+           FROM routing_steps s JOIN operations o ON o.id=s.operation_id LEFT JOIN work_centers w ON w.id=s.work_center_id
+           WHERE s.product_id=? ORDER BY s.position, s.id""", (pid,))]
+
+
+def routing_norm_ops(steps, batch):
+    """The norm's operations from the routing: for an hourly operation, hours per 1,000 (setup spread over the usual batch)."""
+    out = []
+    for s in steps:
+        if s["charge"] == "hour":
+            h = (1000 / s["per_hour"] if s["per_hour"] else 0) + ((s["setup_min"] or 0) / 60 * 1000 / batch if batch else 0)
+            out.append({"operation_id": s["operation_id"], "qty": round(h, 4)})
+        else:
+            out.append({"operation_id": s["operation_id"], "qty": 1.0})
+    return out
+
+
+def routing_dict(db, product):
+    pid = product["id"]
+    r = db.execute("SELECT * FROM routings WHERE product_id=?", (pid,)).fetchone()
+    steps = routing_steps(db, pid)
+    batch = r["batch_qty"] if r else None
+    ops = operations_by_id(db)
+    norm_ops = routing_norm_ops(steps, batch)
+    for s, o in zip(steps, norm_ops):
+        calc = costing.compute({"operations": [o]}, dict(product), None, ops)
+        s["hours_per_1000"] = round(1000 / s["per_hour"], 4) if s["per_hour"] else None
+        s["norm_qty"] = o["qty"]
+        s["cost"] = calc["operations"] if not calc["problems"] else None          # per ONE unit, like the norm
+        s["problems"] = calc["problems"]
+    total = costing.compute({"operations": norm_ops}, dict(product), None, ops) if steps else None
+    approved = db.execute("SELECT * FROM norm_versions WHERE product_id=? AND status='approved'", (pid,)).fetchone()
+    norm_ops_cost = norm_cost(db, product, norm_from_row(approved), ops)["operations"] if approved else None
+    return {"product": {k: product[k] for k in ("id", "sku", "name", "unit", "kg_per_1000", "standard_cost")},
+            "batch_qty": batch, "note": r["note"] if r else "", "updated_by": r["updated_by"] if r else None,
+            "updated_at": r["updated_at"] if r else None, "steps": steps, "norm_operations": norm_ops,
+            "operations_cost": total["operations"] if total else None, "problems": total["problems"] if total else [],
+            "norm_operations_cost": norm_ops_cost,
+            "hours_per_1000": round(sum(s["hours_per_1000"] or 0 for s in steps), 4) if steps else None}
+
+
+@app.get("/api/routings")
+def list_routings():
+    db = get_db()
+    rows = db.execute("""SELECT p.*, r.batch_qty, r.updated_at FROM routings r JOIN products p ON p.id=r.product_id ORDER BY p.sku""").fetchall()
+    out = []
+    for p in rows:
+        d = routing_dict(db, p)
+        out.append({**d["product"], "steps": len(d["steps"]), "hours_per_1000": d["hours_per_1000"], "batch_qty": d["batch_qty"],
+                    "operations_cost": d["operations_cost"], "norm_operations_cost": d["norm_operations_cost"],
+                    "work_centers": sorted({s["work_center"] for s in d["steps"] if s["work_center"]}), "updated_at": d["updated_at"]})
+    return jsonify(out)
+
+
+@app.get("/api/routings/<int:pid>")
+def get_routing(pid):
+    db = get_db()
+    return jsonify(routing_dict(db, costing_product(db, pid)))
+
+
+@app.post("/api/routings/<int:pid>")
+def save_routing(pid):
+    """Admins and engineers. Body: batch_qty (the usual order size, to spread setup time), note,
+    steps [{operation_id, work_center_id, setup_min, per_hour, note}] in order. No steps removes the routing."""
+    d = request.get_json(force=True) or {}
+    db = get_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        p = costing_product(db, pid)
+        ops = operations_by_id(db)
+        wcs = {r["id"]: r for r in db.execute("SELECT * FROM work_centers")}
+        steps = []
+        for i, s in enumerate(d.get("steps") or [], start=1):
+            if not isinstance(s, dict) or s.get("operation_id") in (None, ""):
+                continue
+            oid = int(s["operation_id"])
+            if oid not in ops:
+                raise ApiError(f"Hapi {i}: operacioni nuk ekziston")
+            wid = s.get("work_center_id")
+            wid = int(wid) if wid not in (None, "") else None
+            if wid is not None and wid not in wcs:
+                raise ApiError(f"Hapi {i}: makina nuk ekziston")
+            per_hour = num(s.get("per_hour"), f"Hapi {i}: njësi në orë", 0, required=False, places=3) or None
+            if ops[oid]["charge"] == "hour" and not per_hour:
+                raise ApiError(f"Hapi {i} ({ops[oid]['name']}): shkruani sa njësi bën në orë, se operacioni paguhet për orë")
+            steps.append((len(steps) + 1, oid, wid, num(s.get("setup_min") or 0, f"Hapi {i}: koha e përgatitjes", 0, places=1),
+                          per_hour, text(s, "note")))
+        batch = num(d.get("batch_qty"), "Sasia e zakonshme e urdhrit", 0, required=False) or None
+        old = [dict(r) for r in db.execute("SELECT operation_id, work_center_id, setup_min, per_hour FROM routing_steps WHERE product_id=? ORDER BY position", (pid,))]
+        db.execute("DELETE FROM routing_steps WHERE product_id=?", (pid,))
+        if steps:
+            db.executemany("INSERT INTO routing_steps(product_id, position, operation_id, work_center_id, setup_min, per_hour, note) VALUES (?,?,?,?,?,?,?)",
+                           [(pid, *s) for s in steps])
+            db.execute("""INSERT INTO routings(product_id, batch_qty, note, updated_by) VALUES (?,?,?,?)
+                          ON CONFLICT(product_id) DO UPDATE SET batch_qty=excluded.batch_qty, note=excluded.note,
+                          updated_by=excluded.updated_by, updated_at=datetime('now','localtime')""",
+                       (pid, batch, text(d, "note"), g.user["username"]))
+        else:
+            db.execute("DELETE FROM routings WHERE product_id=?", (pid,))
+        audit(db, "routing", pid, "update" if old else "create", p["sku"], steps=[len(old), len(steps)], batch_qty=batch)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(routing_dict(db, p))
+
+
+def week_start(day):
+    return day - timedelta(days=day.weekday())
+
+
+def capacity_plan(db, weeks=8):
+    """Load per work center and week from open production orders. An order's hours fall in the week of its due date;
+    with no date, or a date already past, they fall in the current week (that work is due now)."""
+    weeks = max(1, min(int(weeks), 26))
+    start = week_start(date.today())
+    starts = [start + timedelta(weeks=i) for i in range(weeks)]
+    wcs = [dict(r) for r in db.execute("SELECT id, name, hours_per_week, active FROM work_centers ORDER BY name")]
+    load = {w["id"]: [0.0] * weeks for w in wcs}
+    orders_by = {w["id"]: [[] for _ in range(weeks)] for w in wcs}
+    later = {w["id"]: 0.0 for w in wcs}
+    orders = db.execute("""SELECT o.id, o.number, o.qty, o.status, o.due_date, o.product_id, p.sku, p.name, p.unit
+                           FROM production_orders o JOIN products p ON p.id=o.product_id
+                           WHERE o.status IN ('planned','started') ORDER BY COALESCE(o.due_date, '0000'), o.id""").fetchall()
+    unrouted, out_orders, today = [], [], date.today().isoformat()
+    steps_cache = {}
+    for o in orders:
+        steps = steps_cache.setdefault(o["product_id"], routing_steps(db, o["product_id"]))
+        if not steps:
+            unrouted.append({"id": o["id"], "number": o["number"], "sku": o["sku"]})
+            continue
+        due = date.fromisoformat(o["due_date"]) if o["due_date"] else None
+        idx = max(0, (week_start(due) - start).days // 7) if due else 0
+        hours = 0.0
+        for s in steps:
+            h = step_hours(s, o["qty"])
+            hours += h
+            if not s["work_center_id"] or not h:
+                continue
+            if idx >= weeks:
+                later[s["work_center_id"]] += h
+            else:
+                load[s["work_center_id"]][idx] += h
+                orders_by[s["work_center_id"]][idx].append({"id": o["id"], "number": o["number"], "sku": o["sku"], "hours": round(h, 2)})
+        out_orders.append({"id": o["id"], "number": o["number"], "sku": o["sku"], "name": o["name"], "qty": o["qty"], "unit": o["unit"],
+                           "status": o["status"], "due_date": o["due_date"], "late": bool(o["due_date"] and o["due_date"] < today),
+                           "hours": round(hours, 2), "week": idx if idx < weeks else None})
+    result = []
+    for w in wcs:
+        if not w["active"] and not any(load[w["id"]]):
+            continue
+        cells = []
+        for i in range(weeks):
+            h = round(load[w["id"]][i], 2)
+            pct = round(h / w["hours_per_week"] * 100) if w["hours_per_week"] else None
+            cells.append({"hours": h, "pct": pct, "over": bool(h > w["hours_per_week"] + 1e-9), "orders": orders_by[w["id"]][i]})
+        result.append({**w, "weeks": cells, "later": round(later[w["id"]], 2)})
+    return {"weeks": [s.isoformat() for s in starts], "work_centers": result, "orders": out_orders, "unrouted": unrouted}
+
+
+@app.get("/api/capacity")
+def capacity():
+    try:
+        weeks = int(request.args.get("weeks", 8))
+    except ValueError:
+        raise ApiError("weeks duhet të jetë numër")
+    return jsonify(capacity_plan(get_db(), weeks))
+
+
+@app.post("/api/production/<int:oid>/due")
+def set_production_due(oid):
+    """Admin: move an order's due date (to level the machine load)."""
+    db = get_db()
+    o = production_for_update(db, oid, ("planned", "started"))
+    due = date_or_none(request.get_json(force=True) or {}, "due_date", "Data")
+    db.execute("UPDATE production_orders SET due_date=? WHERE id=?", (due, oid))
+    audit(db, "production", oid, "due", o["number"], due_date=[o["due_date"], due])
+    return jsonify(ok=True)
+
+
 # ---------------------------------------------------------------- "Sot": what each role should do now
 @app.get("/api/today")
 def today_list():                       # not cached as a whole: it differs per role (the count plan inside is cached)
@@ -3432,6 +3720,22 @@ def today_list():                       # not cached as a whole: it differs per 
                               g.user["username"]), "norma tuajat të refuzuara, për t'i rishikuar", "costing", "urgent")
         add("no_norm", one("SELECT COUNT(*) FROM products WHERE active=1 AND norm_id IS NULL AND material_id IS NOT NULL"),
             "artikuj të prodhuar pa normë të miratuar", "costing")
+    if role in ("admin", "engineer"):
+        late_cmp = one("SELECT COUNT(*) FROM complaints WHERE status='open' AND due_date < ?", today)
+        add("cmp_late", late_cmp, "ankesa klientësh pas afatit", "complaints", "urgent", "Klienti pret përgjigjen 8D")
+        add("cmp_open", one("SELECT COUNT(*) FROM complaints WHERE status='open'") - late_cmp, "ankesa klientësh të hapura", "complaints")
+    if role == "admin":
+        try:
+            cap = capacity_plan(db, 2)
+            over = sum(1 for w in cap["work_centers"] if any(c["over"] for c in w["weeks"]))
+            add("cap_over", over, "makina të mbingarkuara këtë javë ose javën që vjen", "capacity", "urgent",
+                "Shtyni urdhra ose shtoni turne")
+        except Exception:
+            pass
+    if role in ("admin", "engineer"):
+        add("no_routing", one("""SELECT COUNT(DISTINCT o.product_id) FROM production_orders o WHERE o.status IN ('planned','started')
+                                 AND NOT EXISTS(SELECT 1 FROM routing_steps s WHERE s.product_id=o.product_id)"""),
+            "artikuj në prodhim pa proces teknologjik", "capacity", "info", "Pa proces, ngarkesa e makinave nuk llogaritet")
     if role in ("admin", "engineer", "staff"):
         held = one("""SELECT COUNT(*) FROM lot_status s WHERE s.status='hold'
                       AND (SELECT SUM(b.qty) FROM stock_balances b WHERE b.product_id=s.product_id AND b.lot=s.lot) > 0.0005""")
@@ -3550,6 +3854,294 @@ def stocktake_plan():
     out.sort(key=lambda r: (-r["overdue_days"], r["sku"]))
     return jsonify(items=out, due=sum(1 for r in out if r["overdue_days"] >= 0), every=COUNT_EVERY["A"] and
                    {"A": COUNT_EVERY["A"], "B": COUNT_EVERY["B"], "C": COUNT_EVERY["C"], "other": COUNT_EVERY[None]})
+
+
+# ---------------------------------------------------------------- customer complaints (8D) and supplier ratings
+SEVERITY = ("minor", "major", "critical")
+D_FIELDS = ("d1_team", "d2_problem", "d3_containment", "d4_root_cause", "d5_action", "d6_verification", "d7_prevention", "d8_closure")
+
+
+def lot_heats(db, pid, lot):
+    """Steel heats a finished lot was made from - also through a subcontractor that turned it into another product."""
+    if not lot:
+        return []
+    return [dict(r) for r in db.execute(
+        """SELECT DISTINCT m.lot, m.product_id, p.sku, p.name, (SELECT COUNT(*) FROM lot_files f WHERE f.lot = m.lot) AS certificates
+           FROM movements m JOIN production_orders o ON o.id=m.production_id JOIN products p ON p.id=m.product_id
+           WHERE m.product_id=o.material_id AND m.lot != '' AND m.kind='OUT'
+             AND m.production_id IN (SELECT production_id FROM movements WHERE lot=? AND kind='IN' AND production_id IS NOT NULL
+                                     AND product_id IN (SELECT ? UNION SELECT product_id FROM sc_lines WHERE out_product_id=? AND lot=?))""",
+        (lot, pid, pid, lot))]
+
+
+def lot_suppliers(db, pid, lot):
+    """Who sold us this lot (goods receipts against purchase orders)."""
+    return [dict(r) for r in db.execute(
+        """SELECT DISTINCT s.id, s.name, po.number FROM movements m JOIN po_lines pl ON pl.id=m.po_line_id
+           JOIN purchase_orders po ON po.id=pl.po_id JOIN suppliers s ON s.id=po.supplier_id
+           WHERE m.product_id=? AND m.lot=? AND m.kind='IN'""", (pid, lot))]
+
+
+def complaint_scope(db, k):
+    """How far the problem can reach: who else got the lot, what is left of it, its heats and their suppliers,
+    and other finished lots made from the same heats."""
+    pid, lot = k["product_id"], k["lot"]
+    if not lot:
+        return {"customers": [], "on_hand": [], "heats": [], "sibling_lots": [], "suppliers": []}
+    customers = [dict(r) for r in db.execute(
+        """SELECT c.name, ROUND(-SUM(m.qty), 3) AS qty FROM movements m JOIN customers c ON c.id=m.customer_id
+           WHERE m.product_id=? AND m.lot=? AND m.kind IN ('OUT','IN') AND m.complaint_id IS NULL
+           GROUP BY c.id HAVING SUM(m.qty) < -0.0005 ORDER BY 2 DESC""", (pid, lot))]
+    on_hand = [dict(r) for r in db.execute(
+        """SELECT l.name AS location, ROUND(b.qty, 3) AS qty FROM stock_balances b JOIN locations l ON l.id=b.location_id
+           WHERE b.product_id=? AND b.lot=? AND b.qty > 0.0005""", (pid, lot))]
+    heats = lot_heats(db, pid, lot)
+    suppliers = {s["id"]: s for s in lot_suppliers(db, pid, lot)}
+    for h in heats:
+        h["suppliers"] = lot_suppliers(db, h["product_id"], h["lot"])
+        suppliers.update({s["id"]: s for s in h["suppliers"]})
+    sibling = []
+    if heats:
+        marks = ",".join("?" * len(heats))
+        sibling = [dict(r) for r in db.execute(
+            f"""SELECT DISTINCT o.lot, p.sku, o.number, (SELECT ROUND(SUM(b.qty), 3) FROM stock_balances b WHERE b.product_id=o.product_id
+                                                      AND b.lot=o.lot) AS on_hand
+                FROM production_orders o JOIN products p ON p.id=o.product_id
+                WHERE o.lot IS NOT NULL AND o.lot != ? AND o.id IN (SELECT production_id FROM movements WHERE kind='OUT'
+                      AND production_id IS NOT NULL AND lot IN ({marks}))""", [lot] + [h["lot"] for h in heats])]
+    return {"customers": customers, "on_hand": on_hand, "heats": heats, "sibling_lots": sibling, "suppliers": list(suppliers.values())}
+
+
+CMP_SELECT = """SELECT k.*, c.name AS customer, p.sku, p.name AS product, p.unit, d.number AS delivery,
+                       (SELECT ROUND(SUM(m.qty), 3) FROM movements m WHERE m.complaint_id=k.id) AS returned
+                FROM complaints k JOIN customers c ON c.id=k.customer_id JOIN products p ON p.id=k.product_id
+                LEFT JOIN deliveries d ON d.id=k.delivery_id"""
+
+
+def complaint_row(db, cid):
+    k = db.execute(CMP_SELECT + " WHERE k.id=?", (cid,)).fetchone()
+    if not k:
+        raise ApiError("Ankesa nuk u gjet", 404)
+    d = dict(k)
+    d["late"] = d["status"] == "open" and bool(d["due_date"]) and d["due_date"] < date.today().isoformat()
+    d["steps_done"] = sum(1 for f in D_FIELDS if d[f])
+    return d
+
+
+@app.get("/api/complaints")
+def list_complaints():
+    db = get_db()
+    open_only = request.args.get("status") == "open"
+    rows = db.execute(CMP_SELECT + (" WHERE k.status='open'" if open_only else "") + " ORDER BY k.id DESC LIMIT 300").fetchall()
+    today = date.today().isoformat()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["late"] = d["status"] == "open" and bool(d["due_date"]) and d["due_date"] < today
+        d["steps_done"] = sum(1 for f in D_FIELDS if d[f])
+        for f in D_FIELDS:
+            del d[f]
+        out.append(d)
+    return jsonify(out)
+
+
+@app.get("/api/complaints/<int:cid>")
+def get_complaint(cid):
+    db = get_db()
+    d = complaint_row(db, cid)
+    d["scope"] = complaint_scope(db, d)
+    st = lot_state(db, d["product_id"], d["lot"])
+    d["lot_status"] = st["status"] if st else None
+    d["company"] = {k: get_setting(db, k) for k in TEXT_SETTINGS}
+    return jsonify(d)
+
+
+def complaint_fields(d, partial=False):
+    out = {}
+    if not partial or "defect" in d:
+        out["defect"] = text(d, "defect")[:200]
+        if not out["defect"]:
+            raise ApiError("Shkruani defektin (p.sh. filetë e dëmtuar, zink i hollë)")
+    if not partial or "severity" in d:
+        out["severity"] = text(d, "severity") or "major"
+        if out["severity"] not in SEVERITY:
+            raise ApiError("Rëndësia duhet të jetë minor, major ose critical")
+    if not partial or "due_date" in d:
+        due = text(d, "due_date") or None
+        if due:
+            try:
+                date.fromisoformat(due)
+            except ValueError:
+                raise ApiError("Afati është i pavlefshëm")
+        out["due_date"] = due
+    if not partial or "qty" in d:
+        out["qty"] = num(d.get("qty"), "Sasia e prekur", 0, required=False)
+    if not partial or "customer_ref" in d:
+        out["customer_ref"] = text(d, "customer_ref")[:80]
+    for f in D_FIELDS:
+        if f in d:
+            out[f] = text(d, f)[:4000]
+    return out
+
+
+@app.post("/api/complaints")
+def create_complaint():
+    """Admin and engineer. Body: customer, product_id, lot, delivery_id, customer_ref, qty, defect, severity, due_date
+    (default: 10 days), d2_problem, hold_lot (true: what is left of the lot is blocked), client_id."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        cust = customer_id(db, text(d, "customer"))
+        if not cust:
+            raise ApiError("Shkruani klientin")
+        p = product_exists(db, d.get("product_id"))
+        lot = text(d, "lot")[:60]
+        did = d.get("delivery_id") or None
+        if did and not db.execute("SELECT 1 FROM deliveries WHERE id=?", (did,)).fetchone():
+            raise ApiError("Fletëdërgesa nuk u gjet", 404)
+        f = complaint_fields(d)
+        if not f["due_date"]:
+            f["due_date"] = (date.today() + timedelta(days=10)).isoformat()
+        number = next_number(db, "complaints", "CMP")
+        cols = ["number", "customer_id", "product_id", "lot", "delivery_id", "created_by"] + list(f)
+        vals = [number, cust, p["id"], lot, did, g.user["username"]] + list(f.values())
+        cid = db.execute(f"INSERT INTO complaints({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals).lastrowid
+        held = False
+        if d.get("hold_lot") is True and lot:
+            st = lot_state(db, p["id"], lot)
+            if not (st and st["status"] in ("hold", "rejected")):
+                set_lot_state(db, p["id"], lot, "hold", "complaint", f"Ankesa {number}: {f['defect']}")
+                held = True
+        audit(db, "complaint", cid, "create", number, product=p["sku"], lot=lot, held=held)
+        resp = remember(db, key, 201, {"id": cid, "number": number, "lot_held": held})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+@app.post("/api/complaints/<int:cid>/update")
+def update_complaint(cid):
+    """Admin and engineer fill in the 8D steps (d1_team ... d8_closure) and change defect, severity, due date, qty."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    k = complaint_row(db, cid)
+    if k["status"] != "open":
+        raise ApiError("Ankesa është mbyllur - rihapeni për ta ndryshuar")
+    f = complaint_fields(d, partial=True)
+    if not f:
+        return jsonify(complaint_row(db, cid))
+    db.execute(f"UPDATE complaints SET {', '.join(c + '=?' for c in f)} WHERE id=?", list(f.values()) + [cid])
+    audit(db, "complaint", cid, "update", k["number"], **diff(k, f, list(f)))
+    return jsonify(complaint_row(db, cid))
+
+
+@app.post("/api/complaints/<int:cid>/status")
+def complaint_status(cid):
+    """Admin and engineer. status: closed (needs root cause D4 and action D5), rejected (not our fault: needs the reason
+    in D8), open (reopen)."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    status = text(d, "status")
+    if status not in ("open", "closed", "rejected"):
+        raise ApiError("Statusi është i pavlefshëm")
+    k = complaint_row(db, cid)
+    if status == k["status"]:
+        raise ApiError("Ankesa e ka tashmë këtë status")
+    if status == "closed" and not (k["d4_root_cause"] and k["d5_action"]):
+        raise ApiError("Para mbylljes plotësoni shkakun rrënjësor (D4) dhe veprimin korrigjues (D5)")
+    if status == "rejected" and not k["d8_closure"]:
+        raise ApiError("Shkruani te D8 pse ankesa nuk pranohet")
+    if status == "open":
+        db.execute("UPDATE complaints SET status='open', closed_by=NULL, closed_at=NULL WHERE id=?", (cid,))
+    else:
+        db.execute("UPDATE complaints SET status=?, closed_by=?, closed_at=datetime('now','localtime') WHERE id=?",
+                   (status, g.user["username"], cid))
+    audit(db, "complaint", cid, status, k["number"])
+    return jsonify(complaint_row(db, cid))
+
+
+@app.post("/api/complaints/<int:cid>/return")
+def complaint_return(cid):
+    """Staff and admin book the goods the customer sent back: they come in under the complaint's lot and the lot is held.
+    Body: qty, location_id, client_id."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    key = request_key(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        done = replay(db, key)
+        if done is not None:
+            db.execute("ROLLBACK")
+            return done
+        k = complaint_row(db, cid)
+        if k["status"] != "open":
+            raise ApiError("Ankesa është mbyllur")
+        qty = num(d.get("qty"), "Sasia e kthyer", 0.001)
+        check_whole(db, k["product_id"], qty, "Sasia e kthyer")
+        lid = d.get("location_id")
+        require_location(db, lid)
+        insert_movement(db, k["product_id"], lid, "IN", qty, k["lot"], k["number"], "Kthyer nga klienti (ankesë)", g.user["username"],
+                        customer=k["customer_id"], complaint_id=cid)
+        if k["lot"]:
+            st = lot_state(db, k["product_id"], k["lot"])
+            if not (st and st["status"] in ("hold", "rejected")):
+                set_lot_state(db, k["product_id"], k["lot"], "hold", "complaint", f"Kthim nga klienti, ankesa {k['number']}")
+        audit(db, "complaint", cid, "return", k["number"], qty=qty)
+        resp = remember(db, key, 201, {"returned": complaint_row(db, cid)["returned"]})
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return resp
+
+
+@app.get("/api/supplier-ratings")
+def supplier_ratings():
+    """Per supplier over the last `days` (default 365): purchase orders on time, incoming inspections passed, and customer
+    complaints traced back to their material. Score = average of the two rates, minus 10 points per complaint."""
+    db = get_db()
+    days = int(num(request.args.get("days") or 365, "Ditët", 1, places=0))
+    since = (date.today() - timedelta(days=days)).isoformat()
+    out = {}
+
+    def row(sid, name):
+        return out.setdefault(sid, {"id": sid, "name": name, "orders": 0, "on_time": 0, "inspections": 0, "passed": 0, "complaints": []})
+
+    for r in db.execute(
+            """SELECT s.id, s.name, po.id AS po_id, po.expected_date, MIN(m.created_at) AS first_in
+               FROM purchase_orders po JOIN suppliers s ON s.id=po.supplier_id JOIN po_lines pl ON pl.po_id=po.id
+               JOIN movements m ON m.po_line_id=pl.id AND m.kind='IN' AND m.reversal_of IS NULL
+               GROUP BY po.id HAVING first_in >= ?""", (since,)):
+        x = row(r["id"], r["name"])
+        if r["expected_date"]:
+            x["orders"] += 1
+            x["on_time"] += r["first_in"][:10] <= r["expected_date"]
+    for r in db.execute("SELECT product_id, lot, result FROM inspections WHERE stage='incoming' AND created_at >= ?", (since,)):
+        for sup in lot_suppliers(db, r["product_id"], r["lot"]):
+            x = row(sup["id"], sup["name"])
+            x["inspections"] += 1
+            x["passed"] += r["result"] == "pass"
+    for k in db.execute("SELECT * FROM complaints WHERE created_at >= ? AND status != 'rejected'", (since,)):
+        sups = {s["id"]: s for s in lot_suppliers(db, k["product_id"], k["lot"])} if k["lot"] else {}
+        for h in lot_heats(db, k["product_id"], k["lot"]):
+            sups.update({s["id"]: s for s in lot_suppliers(db, h["product_id"], h["lot"])})
+        for sup in sups.values():
+            row(sup["id"], sup["name"])["complaints"].append(k["number"])
+    for x in out.values():
+        x["on_time_pct"] = round(x["on_time"] / x["orders"] * 100) if x["orders"] else None
+        x["pass_pct"] = round(x["passed"] / x["inspections"] * 100) if x["inspections"] else None
+        rates = [v for v in (x["on_time_pct"], x["pass_pct"]) if v is not None]
+        x["score"] = max(0, round(sum(rates) / len(rates)) - 10 * len(x["complaints"])) if rates else None
+        x["grade"] = None if x["score"] is None else "A" if x["score"] >= 90 else "B" if x["score"] >= 75 else "C"
+    return jsonify(days=days, suppliers=sorted(out.values(), key=lambda x: (x["score"] is None, -(x["score"] or 0), x["name"])))
 
 
 # ---------------------------------------------------------------- subcontracting (plating, heat treatment)
@@ -4120,13 +4712,7 @@ def delivery_certificate(did):
                 x["inspection"] = inspection_dict(db, row["id"])
             if not (x["inspection"] and x["inspection"]["results"]):
                 measured_all = False
-            x["heats"] = [dict(r) for r in db.execute(
-                """SELECT DISTINCT m.lot, p.sku, p.name, (SELECT COUNT(*) FROM lot_files f WHERE f.lot = m.lot) AS certificates
-                   FROM movements m JOIN production_orders o ON o.id=m.production_id JOIN products p ON p.id=m.product_id
-                   WHERE m.product_id=o.material_id AND m.lot != '' AND m.kind='OUT'
-                     AND m.production_id IN (SELECT production_id FROM movements WHERE lot=? AND kind='IN' AND production_id IS NOT NULL
-                                             AND product_id IN (SELECT ? UNION SELECT product_id FROM sc_lines WHERE out_product_id=? AND lot=?))""",
-                (x["lot"], l["product_id"], l["product_id"], x["lot"]))]
+            x["heats"] = lot_heats(db, l["product_id"], x["lot"])
             x["processes"] = [p for p in lot_processes(db, x["lot"]) if p["out_product_id"] == l["product_id"]]
     dn["suggested_type"] = "3.1" if measured_all and dn["lines"] else "2.2"
     return jsonify(dn)
@@ -4190,7 +4776,10 @@ def trace_lot():
         """SELECT i.id, i.number, i.stage, i.result, i.created_by, i.created_at, p.sku, i.product_id FROM inspections i
            JOIN products p ON p.id=i.product_id WHERE i.lot = ? ORDER BY i.id DESC""", (lot,))]
     processes = lot_processes(db, lot)
-    return jsonify(lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files, made_from=made_from,
+    complaints = [dict(r) for r in db.execute(
+        """SELECT k.id, k.number, k.defect, k.status, k.created_at, c.name AS customer, p.sku FROM complaints k
+           JOIN customers c ON c.id=k.customer_id JOIN products p ON p.id=k.product_id WHERE k.lot = ? ORDER BY k.id DESC""", (lot,))]
+    return jsonify(complaints=complaints, lot=lot, products=out, movements=moves[-1000:], movements_total=len(moves), files=files, made_from=made_from,
                    used_in=used_in, inspections=inspections, processes=processes)
 
 

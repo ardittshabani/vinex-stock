@@ -31,10 +31,10 @@ Built one at a time. Each item lands on the Insights page unless noted.
 - [x] **Customer complaints (8D)** linked to lots: reach of the problem (other customers, stock, heats, sibling lots, steel supplier), lot hold, returned goods, printable 8D report; **supplier ratings** from on-time orders, incoming inspections and complaints
 - [x] **Subcontracting**: lots sent to the plater / heat treater stay ours at their location, come back as the same or a plated product under the same lot, weight check, processing cost added, losses written off; trace and certificate show the step
 - [x] **Lot quality**: inspection plans per product, measured inspections, lot hold / release / reject enforced on every issue, optional hold of new lots until inspected, EN 10204 2.2 / 3.1 certificate per delivery
+- [x] **Count differences with a reason** (damage, wrong item, not booked, ...) on counts, approvals and stocktake analytics; **stock reserved by customer orders** shown as free / reserved, checked on manual issues, shortages in *Sot*
 
 ## Next
 - [ ] **Pro-Data link**: send delivered lines straight to Pro-Data for invoicing once its API / import format is known (today: CSV)
-- [ ] **Count differences with a reason** (damage, wrong item, not booked) and sales-order reservation
 - [ ] **Seasonal forecast**: add yearly seasonality (Holt-Winters) once there are two years of history
 - [ ] **Products used together**: which items are issued on the same reference (bolt + nut + washer kits)
 

@@ -824,7 +824,7 @@ function stockTable() {
     <td class="hm muted">${esc(s.category)}</td>
     <td class="c-gauge" style="width:18%">${gauge(s)}</td>
     <td class="num c-qty"><span class="qty">${fmt(s.total)}</span><span class="unit">${esc(UNIT(s.unit))}</span>${altLine(s.total, s)}
-      ${s.locations.length > 1 ? `<div class="sub">${s.locations.length} lokacione</div>` : s.locations.length ? `<div class="sub">${esc(s.locations[0].location)}</div>` : ''}${s.on_order ? `<div class="sub">+${fmt(s.on_order)} në porosi</div>` : ''}</td>
+      ${s.locations.length > 1 ? `<div class="sub">${s.locations.length} lokacione</div>` : s.locations.length ? `<div class="sub">${esc(s.locations[0].location)}</div>` : ''}${s.on_order ? `<div class="sub">+${fmt(s.on_order)} në porosi</div>` : ''}${s.reserved ? `<div class="sub ${s.free < 0 ? 'late' : ''}">${fmt(s.reserved)} për klientë · ${s.free < 0 ? `mungojnë ${fmt(-s.free)}` : `${fmt(s.free)} të lira`}</div>` : ''}</td>
     <td class="c-status">${statusPill(s.status)}</td>
     <td class="rowacts"><button class="link" onclick="lotsDialog(${s.id})">Detajet</button><button class="link" onclick="showHistory(${s.id})">Historiku</button><button class="link" onclick="openProduct(${s.id})">Analiza</button></td></tr>`).join('')}</tbody></table>
     <div class="gridfoot"><span>Shfaqen ${rows.length} nga ${state.stock.length} artikuj</span><span>Vlera në stok ${money(rows.reduce((t, s) => t + Math.max(s.total, 0) * (s.unit_cost || 0), 0))}</span></div>`;
@@ -910,6 +910,7 @@ function movementDialog(kind, presetPid, presetLot) {
     <div class="field" id="weighrow" hidden><label>Ose peshoni: kg neto në peshore</label><input id="weigh" type="number" step="any" min="0" inputmode="decimal" placeholder="p.sh. 12,4"><div class="hint" id="weighinfo"></div></div>
     ${kind === 'IN' ? '<details class="morefields"><summary>Çmimi i blerjes (opsional)</summary><div class="field"><label>Çmimi për njësi në €, mesatarizohet me koston e stokut</label><input name="unit_cost" type="number" step="any" min="0" inputmode="decimal"></div></details>' : ''}
     ${kind === 'OUT' ? '<div class="field"><label>Klienti (opsional)</label><input name="customer" list="custlist" autocomplete="off" placeholder="Kujt i shkon malli"><datalist id="custlist"></datalist></div>' : ''}
+    ${kind === 'ADJUST' ? `<div class="field" id="reasonrow" ${blind ? '' : 'hidden'}><label>${blind ? 'Arsyeja, nëse dini që ka diferencë (opsionale)' : 'Sasia ndryshon nga sistemi: pse?'}</label><select name="reason">${reasonOpts('')}</select></div>` : ''}
     <div class="hint" id="avail"></div><div class="hint" id="fifo"></div>
     <div class="two">
       <div class="field"><label>Referenca (porosia, urdhri i punës, fletëdërgesa)</label><input name="reference"></div>
@@ -920,7 +921,7 @@ function movementDialog(kind, presetPid, presetLot) {
     const p = findProduct(v.product);
     if (!p) throw new Error('Zgjidhni një artikull nga lista');
     const body = { kind, product_id: p.id, location_id: +v.location_id, lot: v.lot, reference: v.reference, note: v.note, client_id: cid };
-    if (kind === 'ADJUST') body.counted = v.counted; else body.qty = v.qty;
+    if (kind === 'ADJUST') { body.counted = v.counted; if (v.reason) body.reason = v.reason; } else body.qty = v.qty;
     if (kind === 'TRANSFER') body.to_location_id = +v.to_location_id;
     const usual = typical?.[kind === 'IN' ? 'IN' : 'OUT'];
     if (['IN', 'OUT', 'TRANSFER'].includes(kind) && usual?.warn_above && +v.qty > usual.warn_above &&
@@ -928,20 +929,38 @@ function movementDialog(kind, presetPid, presetLot) {
       throw new Error('Kontrolloni sasinë');
     if (kind === 'IN' && v.unit_cost !== '') body.unit_cost = v.unit_cost;
     if (kind === 'OUT' && v.customer) body.customer = v.customer;
-    const r = await api('/movements', { method: 'POST', body });
+    let r;
+    try { r = await api('/movements', { method: 'POST', body }); }
+    catch (ex) {     // stock promised to open customer orders: ask before giving it away
+      if (ex.data?.reserved === undefined || !confirm(ex.message + '\n\nTë nxirret gjithsesi?')) throw ex;
+      r = await api('/movements', { method: 'POST', body: { ...body, confirm_reserved: true } });
+    }
     const what = { IN: 'Pranimi', OUT: 'Dalja', TRANSFER: 'Transferimi', ADJUST: 'Numërimi' }[kind];
-    if (r.ids?.length && !r.pending) toast(r.message || `${what} u ruajt: ${p.sku}, ${fmt(+(body.qty ?? body.counted))} ${UNIT(p.unit)}`, { label: 'Zhbëj', run: () => undoMovement(r.ids[0]) });
+    if (kind === 'ADJUST' && r.delta && !r.reason && r.count_id)   // a blind count found a difference: say why, if known
+      toast(`Numërimi u ruajt: diferencë ${signed(r.delta)} ${UNIT(p.unit)}`, { label: 'Shpjego', run: () => explainCount(r.count_id, p, r.delta) });
+    else if (r.ids?.length && !r.pending) toast(r.message || `${what} u ruajt: ${p.sku}, ${fmt(+(body.qty ?? body.counted))} ${UNIT(p.unit)}`, { label: 'Zhbëj', run: () => undoMovement(r.ids[0]) });
     else toast(r.message || `${what} u ruajt`);
   });
   if (kind === 'OUT') loadCustomers().then(cs => { const dl = $('#custlist'); if (dl) dl.innerHTML = cs.filter(c => c.active).map(c => `<option value="${esc(c.name)}">`).join(''); });
-  let detail = [], typical = null;
+  let detail = [], typical = null, sysQty = null;
+  const reasonRow = () => {    // a count that differs from the system asks why (not for blind counts: the system qty is unknown there)
+    const row = $('#reasonrow'); if (!row || blind) return;
+    const c = form.counted.value, differs = c !== '' && sysQty != null && Math.abs(+c - sysQty) >= 0.0005;
+    row.hidden = !differs; form.reason.required = differs;
+  };
   const hint = async () => {
     const p = findProduct(form.product.value);
-    if (!p) { $('#avail').textContent = ''; return; }
+    if (!p) { $('#avail').textContent = ''; sysQty = null; reasonRow(); return; }
     if (blind) { $('#avail').textContent = 'Numërim i verbër: numëroni çfarë shihni, sasia e sistemit nuk shfaqet.'; return; }
     const r = await api(`/availability?product_id=${p.id}&location_id=${form.location_id.value}&lot=${encodeURIComponent(form.lot.value)}`);
-    $('#avail').innerHTML = `Në këtë lokacion${form.lot.value ? ' dhe lot' : ''} tani: <b>${fmt(r.qty)} ${esc(UNIT(p.unit))}</b>`;
+    sysQty = r.qty; reasonRow();
+    $('#avail').innerHTML = `Në këtë lokacion${form.lot.value ? ' dhe lot' : ''} tani: <b>${fmt(r.qty)} ${esc(UNIT(p.unit))}</b>` +
+      (kind === 'OUT' && r.reserved ? ` · <span class="${r.free < 0 ? 'late' : ''}">${fmt(r.reserved)} të rezervuara për porosi klientësh, ${fmt(Math.max(r.free, 0))} të lira gjithsej</span>` : '');
   };
+  if (kind === 'ADJUST') {
+    countReasons().then(() => { if (form.reason) form.reason.innerHTML = reasonOpts(form.reason.value); });
+    form.counted.addEventListener('input', reasonRow);
+  }
   const fifo = () => {   // oldest lot first: suggest it, and warn when a newer one is picked
     const el = $('#fifo'); el.innerHTML = '';
     if (!['OUT', 'TRANSFER'].includes(kind)) return;
@@ -1011,9 +1030,23 @@ function movementDialog(kind, presetPid, presetLot) {
   fillLots(); hint();
   form.querySelector('[data-scan]').onclick = () => scanProduct(form);
 }
+function explainCount(id, p, delta) {
+  reasonDialog(`Diferenca në ${p.sku}`, `Numërimi ndryshon nga sistemi me <b>${signed(delta)} ${esc(UNIT(p.unit))}</b>. Zgjidhni pse, nëse e dini.`, '',
+    async reason => { await api(`/counts/${id}/reason`, { method: 'POST', body: { reason } }); toast('Arsyeja u ruajt'); });
+}
 async function undoMovement(id) {
   try { await api(`/movements/${id}/undo`, { method: 'POST', body: {} }); toast('U zhbë: u regjistrua lëvizja e kundërt'); show(true); }
   catch (e) { toast(e.message); }
+}
+let COUNT_REASONS = null;     // [{code, label}] from the server, loaded once
+const countReasons = async () => COUNT_REASONS ||= await api('/stocktake/reasons').catch(() => []);
+const reasonLabel = code => code ? (COUNT_REASONS?.find(r => r.code === code)?.label || code) : '';
+const reasonOpts = (sel, blank = 'Zgjidhni arsyen…') => `<option value="">${blank}</option>` + (COUNT_REASONS || []).map(r => `<option value="${r.code}" ${r.code === sel ? 'selected' : ''}>${esc(r.label)}</option>`).join('');
+async function reasonDialog(title, info, current, save) {   // explain a count difference (after a blind count, at approval, later)
+  await countReasons();
+  openDialog(`<form><h2>${esc(title)}</h2><p class="muted">${info}</p>
+    <div class="field"><label>Arsyeja e diferencës</label><select name="reason" required>${reasonOpts(current)}</select></div>
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj</button></div></form>`, v => save(v.reason));
 }
 function findProduct(val) {
   const v = (val || '').trim().toLowerCase();
@@ -1710,7 +1743,7 @@ async function viewAnActivity() {
 }
 
 async function viewAnStocktake() {
-  const f = state.af, d = await api('/analytics/stocktake?' + afQuery(f)), s = d.summary;
+  const f = state.af, [d] = await Promise.all([api('/analytics/stocktake?' + afQuery(f)), countReasons()]), s = d.summary;
   const group = (title, rows) => `<section class="panel"><div class="ph"><h2>${title}</h2></div>${rows.length ? `<div class="tablewrap"><table class="cards"><thead><tr><th></th><th class="num">Numërime</th><th class="num">Saktësia</th><th class="num">Mungesë</th><th class="num">Tepricë</th><th class="num">Neto</th></tr></thead><tbody>
     ${rows.map(r => `<tr><td class="strong">${esc(r.name)}</td><td data-label="Numërime" class="num">${r.counts}</td><td data-label="Saktësia" class="num">${fmt(r.accuracy)}%</td><td data-label="Mungesë" class="num outq">${r.loss ? money(r.loss) : '—'}</td><td data-label="Tepricë" class="num in">${r.gain ? money(r.gain) : '—'}</td><td data-label="Neto" class="num strong">${money(r.net)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Pa numërime.</div>'}</section>`;
   $('#view').innerHTML = phead('Saktësia e inventarizimit', `${s.counts} numërime`, csvBtn + (canMove() ? ` <button class="btn primary" onclick="movementDialog('ADJUST')">${icon('clip')}Numërim i ri</button>` : '')) + afBar(f) + (!s.counts
@@ -1721,15 +1754,22 @@ async function viewAnStocktake() {
       <div><div class="v">${money(s.gain)}</div><div class="l">Vlera e tepërt në numërime</div></div>
       <div><div class="v">${money(s.net)}</div><div class="l">Diferenca neto, ${s.products} artikuj të numëruar</div></div>
     </div>
+    ${d.by_reason.length ? `<section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Pse ndryshoi stoku</h2>${d.unexplained ? `<span class="muted small">${d.unexplained} diferenca pa arsye${canMove() ? ', shpjegojini më poshtë' : ''}</span>` : ''}</div><div class="tablewrap"><table class="cards"><thead><tr><th>Arsyeja</th><th class="num">Diferenca</th><th class="num">Mungesë</th><th class="num">Tepricë</th><th class="num">Neto</th></tr></thead><tbody>
+      ${d.by_reason.map(r => `<tr><td class="strong">${r.reason ? esc(reasonLabel(r.reason)) : '<span class="late">Pa arsye</span>'}</td><td data-label="Diferenca" class="num">${r.counts}</td><td data-label="Mungesë" class="num outq">${r.loss ? money(r.loss) : '—'}</td><td data-label="Tepricë" class="num in">${r.gain ? money(r.gain) : '—'}</td><td data-label="Neto" class="num strong">${money(r.net)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
     <div class="cols" style="margin-bottom:14px">${group('Sipas lokacionit', d.by_location)}${group('Sipas personit që numëroi', d.by_person)}</div>
     <section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Artikujt me diferencat më të mëdha</h2></div><div class="tablewrap"><table class="cards"><thead><tr><th>Artikulli</th><th class="num">Numërime</th><th class="num">Saktësia</th><th class="num">Diferenca totale</th><th class="num">Vlera neto</th></tr></thead><tbody>
       ${d.by_product.map(r => `<tr class="click" onclick="openProduct(${r.id})"><td><div class="sku">${esc(r.name)}</div><div class="sub">${esc(r.product)}</div></td><td data-label="Numërime" class="num">${r.counts}</td><td data-label="Saktësia" class="num">${fmt(r.accuracy)}%</td><td data-label="Diferenca totale" class="num">${fmt(r.abs_qty_diff)}<span class="unit">${esc(UNIT(r.unit))}</span></td><td data-label="Vlera neto" class="num strong ${r.net < 0 ? 'outq' : r.net > 0 ? 'in' : ''}">${money(r.net)}</td></tr>`).join('')}
     </tbody></table></div></section>
-    <section class="panel"><div class="ph"><h2>Numërimet që nuk përputhen</h2></div>${d.differences.length ? `<div class="tablewrap"><table class="cards"><thead><tr><th>Kur</th><th>Artikulli</th><th>Lokacioni</th><th>Loti</th><th class="num">Sistemi</th><th class="num">Numëruar</th><th class="num">Diferenca</th><th class="num">Vlera</th><th>Nga</th></tr></thead><tbody>
-      ${d.differences.map(r => `<tr><td data-label="Kur" class="small muted">${esc(when(r.date))}</td><td data-label="Artikulli"><span class="sku">${esc(r.sku)}</span></td><td data-label="Lokacioni">${esc(r.location)}</td><td data-label="Loti">${esc(r.lot)}</td><td data-label="Sistemi" class="num">${fmt(r.system)}</td><td data-label="Numëruar" class="num">${fmt(r.counted)}</td><td data-label="Diferenca" class="num strong ${r.diff < 0 ? 'outq' : 'in'}">${signed(r.diff)}</td><td data-label="Vlera" class="num">${money(r.value)}</td><td data-label="Nga" class="small">${esc(r.operator)}</td></tr>`).join('')}
+    <section class="panel"><div class="ph"><h2>Numërimet që nuk përputhen</h2></div>${d.differences.length ? `<div class="tablewrap"><table class="cards"><thead><tr><th>Kur</th><th>Artikulli</th><th>Lokacioni</th><th>Loti</th><th class="num">Sistemi</th><th class="num">Numëruar</th><th class="num">Diferenca</th><th class="num">Vlera</th><th>Arsyeja</th><th>Nga</th></tr></thead><tbody>
+      ${d.differences.map(r => `<tr><td data-label="Kur" class="small muted">${esc(when(r.date))}</td><td data-label="Artikulli"><span class="sku">${esc(r.sku)}</span></td><td data-label="Lokacioni">${esc(r.location)}</td><td data-label="Loti">${esc(r.lot)}</td><td data-label="Sistemi" class="num">${fmt(r.system)}</td><td data-label="Numëruar" class="num">${fmt(r.counted)}</td><td data-label="Diferenca" class="num strong ${r.diff < 0 ? 'outq' : 'in'}">${signed(r.diff)}</td><td data-label="Vlera" class="num">${money(r.value)}</td><td data-label="Arsyeja" class="small">${r.reason ? esc(reasonLabel(r.reason)) : '<span class="muted">pa arsye</span>'}${isAdmin() || (canMove() && r.operator === state.user?.username) ? ` <button type="button" class="link" data-why="${r.id}">${r.reason ? 'Ndrysho' : 'Shpjego'}</button>` : ''}</td><td data-label="Nga" class="small">${esc(r.operator)}</td></tr>`).join('')}
     </tbody></table></div>` : '<div class="empty"><b>Çdo numërim u përputh</b></div>'}</section>`);
   bindAf(f, 'vinex.af', viewAnStocktake);
-  $('[data-csv]').onclick = () => downloadCSV('stocktake-differences.csv', ['Data', 'Shifra', 'Emërtimi', 'Lokacioni', 'Loti', 'Sistemi', 'Numëruar', 'Diferenca', 'Vlera (EUR)', 'Nga'], d.differences.map(r => [r.date, r.sku, r.name, r.location, r.lot, r.system, r.counted, r.diff, r.value, r.operator]));
+  $$('[data-why]').forEach(b => b.onclick = () => {
+    const r = d.differences.find(x => x.id === +b.dataset.why);
+    reasonDialog(`Diferenca në ${r.sku}`, `${esc(r.location)}${r.lot ? ', loti ' + esc(r.lot) : ''}: sistemi ${fmt(r.system)}, numëruar ${fmt(r.counted)} (${signed(r.diff)}, ${money(r.value)}).`, r.reason,
+      async reason => { await api(`/counts/${r.id}/reason`, { method: 'POST', body: { reason } }); toast('Arsyeja u ruajt'); });
+  });
+  $('[data-csv]').onclick = () => downloadCSV('stocktake-differences.csv', ['Data', 'Shifra', 'Emërtimi', 'Lokacioni', 'Loti', 'Sistemi', 'Numëruar', 'Diferenca', 'Vlera (EUR)', 'Arsyeja', 'Nga'], d.differences.map(r => [r.date, r.sku, r.name, r.location, r.lot, r.system, r.counted, r.diff, r.value, reasonLabel(r.reason), r.operator]));
 }
 
 /* ---------- sales orders and delivery notes (fletëdërgesa) ---------- */
@@ -2972,13 +3012,13 @@ function productLabelsPicker() {
 state.planAll = false;
 async function viewCounting() {
   state.rowOpen = id => movementDialog('ADJUST', +id);
-  const [plan, pend] = await Promise.all([api('/stocktake/plan'), api('/stocktake/pending')]);
+  const [plan, pend] = await Promise.all([api('/stocktake/plan'), api('/stocktake/pending'), countReasons()]);
   const list = state.planAll ? plan.items : plan.items.filter(r => r.overdue_days >= 0);
   $('#view').innerHTML = phead('Plani i numërimit', `${plan.due} artikuj për t'u numëruar`, canMove() ? `<button class="btn primary" onclick="movementDialog('ADJUST')">${icon('clip')}Numërim i ri</button>` : '') + `
-    ${pend.length ? `<section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Presin miratim (${pend.length})</h2></div><div class="tablewrap"><table class="cards"><thead><tr><th>Kur</th><th>Artikulli</th><th>Lokacioni</th><th>Loti</th><th class="num">Sistemi</th><th class="num">Numëruar</th><th class="num">Diferenca</th><th class="num">Vlera</th><th>Nga</th><th></th></tr></thead><tbody>
+    ${pend.length ? `<section class="panel" style="margin-bottom:14px"><div class="ph"><h2>Presin miratim (${pend.length})</h2></div><div class="tablewrap"><table class="cards"><thead><tr><th>Kur</th><th>Artikulli</th><th>Lokacioni</th><th>Loti</th><th class="num">Sistemi</th><th class="num">Numëruar</th><th class="num">Diferenca</th><th class="num">Vlera</th><th>Arsyeja</th><th>Nga</th><th></th></tr></thead><tbody>
       ${pend.map(c => `<tr><td data-label="Kur" class="small muted">${esc(when(c.created_at))}</td><td data-label="Artikulli"><span class="sku">${esc(c.sku)}</span></td><td data-label="Lokacioni">${esc(c.location)}</td><td data-label="Loti">${esc(c.lot)}</td>
         <td data-label="Sistemi" class="num">${fmt(c.system_qty)}</td><td data-label="Numëruar" class="num">${fmt(c.counted)}</td><td data-label="Diferenca" class="num strong outq">${signed(c.delta)}</td>
-        <td data-label="Vlera" class="num">${c.value != null ? money(-c.value) : '—'}</td><td data-label="Nga" class="small">${esc(c.operator)}</td>
+        <td data-label="Vlera" class="num">${c.value != null ? money(-c.value) : '—'}</td><td data-label="Arsyeja" class="small">${esc(reasonLabel(c.reason)) || '<span class="muted">pa arsye</span>'}</td><td data-label="Nga" class="small">${esc(c.operator)}</td>
         <td class="rowacts">${isAdmin() ? `<button class="link" data-appr="${c.id}">Mirato</button><button class="link" data-rej="${c.id}">Refuzo</button>` : '<span class="muted small">te administratori</span>'}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
     <div class="filters"><div class="seg" role="group"><button data-pa="0" class="${!state.planAll ? 'on' : ''}">Për t'u numëruar (${plan.due})</button><button data-pa="1" class="${state.planAll ? 'on' : ''}">Të gjithë (${plan.items.length})</button></div></div>
     <section class="panel tablewrap">${list.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th>Klasa</th><th>Numërimi i fundit</th><th>Radha</th><th class="num">Në stok</th><th>Lokacionet</th><th></th></tr></thead><tbody>
@@ -2991,7 +3031,11 @@ async function viewCounting() {
     <p class="muted small">Numërimi ciklik: artikujt A (80% e vlerës së përdorimit) numërohen çdo ${plan.every.A} ditë, B çdo ${plan.every.B}, C çdo ${plan.every.C}, të tjerët një herë në vit. Kur një magazinier numëron humbje të madhe (cilësimet: ${esc(state.settings?.blind_counts ? 'numërim i verbër, ' : '')}kufijtë e miratimit), korrigjimi pret administratorin.</p>`;
   $$('[data-pa]').forEach(b => b.onclick = () => { state.planAll = b.dataset.pa === '1'; viewCounting(); });
   const decide = (id, action) => async () => {
-    if (!confirm(action === 'approve' ? 'Të regjistrohet ky korrigjim i stokut?' : 'Të refuzohet ky numërim? Numëroni përsëri artikullin.')) return;
+    const c = pend.find(x => x.id === +id);
+    if (action === 'approve')     // the admin confirms (or corrects) why the stock is missing, then books it
+      return reasonDialog(`Mirato korrigjimin e ${c.sku}`, `Regjistrohet ${signed(c.delta)} ${esc(UNIT(c.unit))} (${c.value != null ? money(-c.value) : 'pa vlerë'}) në ${esc(c.location)}.`, c.reason,
+        async reason => { await api(`/stocktake/pending/${id}/approve`, { method: 'POST', body: { reason } }); toast('Korrigjimi u regjistrua'); });
+    if (!confirm('Të refuzohet ky numërim? Numëroni përsëri artikullin.')) return;
     try { await api(`/stocktake/pending/${id}/${action}`, { method: 'POST', body: {} }); toast(action === 'approve' ? 'Korrigjimi u regjistrua' : 'Numërimi u refuzua'); show(true); }
     catch (e) { toast(e.message); }
   };

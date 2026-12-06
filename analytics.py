@@ -282,7 +282,7 @@ def activity(db, f):
 def stocktake(db, f):
     w, a = _where(f, alias="c")
     rows = db.execute(
-        f"""SELECT c.id, c.created_at, c.system_qty, c.counted, c.counted - c.system_qty AS diff, c.lot, c.operator,
+        f"""SELECT c.id, c.created_at, c.system_qty, c.counted, c.counted - c.system_qty AS diff, c.lot, c.operator, c.reason,
                    p.id AS pid, p.sku, p.name, p.unit, COALESCE(p.unit_cost, 0) AS cost, l.name AS location
             FROM counts c JOIN products p ON p.id = c.product_id JOIN locations l ON l.id = c.location_id
             WHERE {w} ORDER BY c.created_at DESC, c.id DESC""", a).fetchall()
@@ -306,6 +306,18 @@ def stocktake(db, f):
             res.append(g)
         return sorted(res, key=lambda g: (g["net"], -g["counts"]))
 
+    by_reason = {}             # only the counts that differed: why stock went missing or turned up
+    for r in rows:
+        if tol(r):
+            continue
+        g = by_reason.setdefault(r["reason"], {"reason": r["reason"], "counts": 0, "loss": 0.0, "gain": 0.0, "abs_qty_diff": 0.0})
+        g["counts"] += 1
+        v = r["diff"] * r["cost"]
+        g["loss" if v < 0 else "gain"] += abs(v)
+        g["abs_qty_diff"] += abs(r["diff"])
+    for g in by_reason.values():
+        g["net"] = round(g["gain"] - g["loss"], 2)
+        g["loss"], g["gain"], g["abs_qty_diff"] = round(g["loss"], 2), round(g["gain"], 2), round(g["abs_qty_diff"], 3)
     loss = sum(-r["diff"] * r["cost"] for r in rows if r["diff"] < 0)
     gain = sum(r["diff"] * r["cost"] for r in rows if r["diff"] > 0)
     by_product = agg("sku")
@@ -319,10 +331,13 @@ def stocktake(db, f):
                     "loss": round(loss, 2), "gain": round(gain, 2), "net": round(gain - loss, 2),
                     "products": len({r["pid"] for r in rows})},
         "by_location": agg("location"), "by_person": agg("operator"),
+        "by_reason": sorted(by_reason.values(), key=lambda g: (g["reason"] == "", g["net"])),
+        "unexplained": by_reason.get("", {}).get("counts", 0),
         "by_product": [g for g in by_product if g["abs_qty_diff"] > 0.0005][:25],
         "differences": [{"id": r["id"], "date": r["created_at"], "sku": r["sku"], "name": r["name"], "unit": r["unit"],
                          "location": r["location"], "lot": r["lot"], "system": r["system_qty"], "counted": r["counted"],
-                         "diff": round(r["diff"], 3), "value": round(r["diff"] * r["cost"], 2), "operator": r["operator"]}
+                         "diff": round(r["diff"], 3), "value": round(r["diff"] * r["cost"], 2), "operator": r["operator"],
+                         "reason": r["reason"]}
                         for r in rows if not tol(r)][:50],
     }
 

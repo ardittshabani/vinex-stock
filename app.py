@@ -719,6 +719,14 @@ def m014_pack_sizes(db):
     db.execute("CREATE INDEX IF NOT EXISTS ix_pack_product ON pack_sizes(product_id, position)")
 
 
+def m015_count_reasons(db):
+    """Why a count differed from the system (damage, wrong item, a booking that was never made...): on the count and on a
+    count waiting for approval, so losses can be told apart from paperwork."""
+    for t in ("counts", "pending_counts"):
+        if not migrations.has_column(db, t, "reason"):
+            db.execute(f"ALTER TABLE {t} ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS = [
     (1, "base schema", m001_base_schema, True),
     (2, "engineer role", m002_engineer_role, False),
@@ -734,6 +742,7 @@ MIGRATIONS = [
     (12, "customer complaints (8D)", m012_complaints, True),
     (13, "routings, work centers, production due dates", m013_routings, True),
     (14, "pack sizes with their own barcodes", m014_pack_sizes, True),
+    (15, "reasons for count differences", m015_count_reasons, True),
 ]
 
 
@@ -1061,13 +1070,15 @@ def stock_summary(db):
         by_product.setdefault(r["product_id"], []).append(
             {"location_id": r["location_id"], "location": r["location"], "qty": r["qty"]}
         )
-    on_order = on_order_by_product(db)
+    on_order, reserved = on_order_by_product(db), reserved_by_orders(db)
     out = []
     for p in products:
         locs = by_product.get(p["id"], [])
         total = round(sum(x["qty"] for x in locs), 3)
         status = "out" if total <= 0 else ("low" if p["min_stock"] > 0 and total <= p["min_stock"] else "ok")
-        out.append({**dict(p), "total": total, "locations": locs, "status": status, "on_order": on_order.get(p["id"], 0)})
+        res = reserved.get(p["id"], 0)
+        out.append({**dict(p), "total": total, "locations": locs, "status": status, "on_order": on_order.get(p["id"], 0),
+                    "reserved": res, "free": round(total - res, 3)})
     return out
 
 
@@ -1496,7 +1507,7 @@ def update_location(lid):
 
 # ---------------------------------------------------------------- stock views
 STOCK_FIELDS = ("id", "sku", "name", "spec", "category", "barcode", "unit", "kg_per_1000", "min_stock", "unit_cost",
-                "total", "locations", "status", "on_order")
+                "total", "locations", "status", "on_order", "reserved", "free")
 
 
 @app.get("/api/stock")
@@ -1527,7 +1538,9 @@ def availability():
     lot = request.args.get("lot", "").strip()
     if not pid or not lid:
         return jsonify(qty=None)
-    return jsonify(qty=balance(db, pid, lid, lot))
+    reserved = reserved_by_orders(db, product_id=pid).get(pid, 0)
+    return jsonify(qty=balance(db, pid, lid, lot), reserved=reserved,
+                   free=round(product_on_hand(db, pid) - reserved, 3) if reserved else None)
 
 
 @app.get("/api/dashboard")
@@ -1628,6 +1641,7 @@ def post_movement():
             have = available(db, pid, lid, lot)
             if qty > have + 1e-9:
                 raise ApiError(f"Stok i pamjaftueshëm{' në lotin ' + lot if lot else ''}: {have:g} në dispozicion, {qty:g} të kërkuara")
+            check_reserved(db, pid, qty, d)
             insert_movement(db, pid, lid, "OUT", -qty, lot, reference, note, operator, customer=customer_id(db, text(d, "customer")))
 
         elif kind == "TRANSFER":
@@ -1647,25 +1661,29 @@ def post_movement():
         else:  # ADJUST
             counted = num(d.get("counted"), "Sasia e numëruar", 0)
             check_whole(db, pid, counted, "Sasia e numëruar")
+            reason = count_reason(d)
             have = balance(db, pid, lid, lot)
             delta = round(counted - have, 3)
             mid = None
             if delta <= -0.0005 and g.user["role"] != "admin" and needs_approval(db, pid, have, delta):
-                db.execute("""INSERT INTO pending_counts(product_id, location_id, lot, system_qty, counted, delta, value, reference, note, operator)
-                              VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                           (pid, lid, lot or "", have, counted, delta, loss_value(db, pid, delta), reference, note, operator))
+                db.execute("""INSERT INTO pending_counts(product_id, location_id, lot, system_qty, counted, delta, value, reference, note, operator, reason)
+                              VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                           (pid, lid, lot or "", have, counted, delta, loss_value(db, pid, delta), reference, note, operator, reason))
                 resp = remember(db, key, 202, {"ok": True, "changed": False, "pending": True,
                                                "message": "Diferenca është e madhe - numërimi u dërgua për miratim te administratori"})
                 db.execute("COMMIT")
                 return resp
             if abs(delta) >= 0.0005:
                 mid = insert_movement(db, pid, lid, "ADJUST", delta, lot, reference,
-                                      (note + " | " if note else "") + f"Stocktake: counted {counted:g}, system had {have:g}", operator)
+                                      reason_note(note, reason) + f"Stocktake: counted {counted:g}, system had {have:g}", operator)
+            else:
+                reason = ""                            # nothing to explain
             # every count is recorded, matching or not, so count accuracy can be measured
-            db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator) VALUES (?,?,?,?,?,?,?)",
-                       (pid, lid, lot or "", have, counted, mid, operator))
+            cur = db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, reason) VALUES (?,?,?,?,?,?,?,?)",
+                             (pid, lid, lot or "", have, counted, mid, operator, reason))
             if mid is None:
                 result, status = {"ok": True, "changed": False, "message": "Numërimi përputhet me sistemin - nuk nevojitet korrigjim"}, 200
+            result.update(count_id=cur.lastrowid, delta=delta if mid else 0, reason=reason)
         if getattr(g, "booked", None):
             result["ids"] = g.booked                   # lets the page offer "Zhbëj" (undo) for a short while
         resp = remember(db, key, status, result)
@@ -1674,6 +1692,27 @@ def post_movement():
         db.execute("ROLLBACK")
         raise
     return resp
+
+
+COUNT_REASONS = {   # why a count differs from the system; the label also goes into the movement note
+    "damage": "Dëmtim / skarco",
+    "wrong_item": "Artikull i ngatërruar (u mor ose u vendos tjetër)",
+    "not_booked": "Lëvizje e paregjistruar (pranim, dalje ose transferim)",
+    "count_error": "Gabim në numërimin e mëparshëm",
+    "loss": "Humbje / mungesë e pashpjeguar",
+    "other": "Tjetër",
+}
+
+
+def count_reason(d):
+    r = text(d, "reason")
+    if r and r not in COUNT_REASONS:
+        raise ApiError("Arsyeja e diferencës nuk njihet")
+    return r
+
+
+def reason_note(note, reason):
+    return (note + " | " if note else "") + (f"Arsyeja: {COUNT_REASONS[reason]} | " if reason else "")
 
 
 REVERSE_KIND = {"IN": "OUT", "OUT": "IN", "ADJUST": "ADJUST", "TRANSFER_IN": "TRANSFER_OUT", "TRANSFER_OUT": "TRANSFER_IN"}
@@ -2444,12 +2483,29 @@ def approved_prices(db):
     return {r["product_id"]: r["price"] for r in db.execute("SELECT product_id, price FROM price_proposals WHERE status='approved'")}
 
 
-def reserved_by_orders(db, exclude_so=None):
-    """Per product: what open sales orders still have to deliver (reserved stock)."""
-    return {r[0]: r[1] for r in db.execute(
+def reserved_by_orders(db, exclude_so=None, product_id=None):
+    """Per product: what open (confirmed, partly delivered) sales orders still have to deliver - reserved stock."""
+    return {r[0]: round(r[1], 3) for r in db.execute(
         f"""SELECT sl.product_id, SUM(MAX(sl.qty - {LINE_DELIVERED}, 0)) FROM so_lines sl
             JOIN sales_orders so ON so.id=sl.so_id AND so.status IN ('confirmed','partial')
-            WHERE so.id != ? GROUP BY sl.product_id""", (exclude_so or 0,))}
+            WHERE so.id != ? AND (? IS NULL OR sl.product_id = ?) GROUP BY sl.product_id""", (exclude_so or 0, product_id, product_id))
+        if r[1] > 0.0005}
+
+
+def check_reserved(db, pid, qty, d):
+    """A manual issue that would leave less than open customer orders still need: ask first (confirm_reserved: true)."""
+    if d.get("confirm_reserved") is True:
+        return
+    reserved = reserved_by_orders(db, product_id=pid).get(pid, 0)
+    if not reserved:
+        return
+    total = round(product_on_hand(db, pid), 3)
+    if total - qty < reserved - 1e-9:
+        sku = db.execute("SELECT sku FROM products WHERE id=?", (pid,)).fetchone()["sku"]
+        err = ApiError(f"{reserved:g} {sku} janë të rezervuara për porosi klientësh të hapura. Pas kësaj daljeje mbeten "
+                       f"{total - qty:g} në stok, {reserved - (total - qty):g} më pak se sa duhen për porositë.", 409)
+        err.extra = {"reserved": reserved, "free": round(total - reserved, 3)}
+        raise err
 
 
 def refresh_so_status(db, so_id):
@@ -3777,6 +3833,9 @@ def today_list():                       # not cached as a whole: it differs per 
         add("so_late", late_so, "porosi klientësh me vonesë", "sales", "urgent", "Data e dorëzimit ka kaluar")
         add("so_open", one("SELECT COUNT(*) FROM sales_orders WHERE status IN ('confirmed','partial')") - late_so,
             "porosi klientësh për t'u dërguar", "sales")
+        on_hand = {r[0]: r[1] for r in db.execute("SELECT product_id, SUM(qty) FROM stock_balances GROUP BY product_id")}
+        add("so_short", sum(1 for pid, q in reserved_by_orders(db).items() if q > (on_hand.get(pid) or 0) + 0.0005),
+            "artikuj ku porositë e klientëve kërkojnë më shumë se stoku", "sales", "urgent", "Prodhoni ose blini mungesën")
         late_sc = one("SELECT COUNT(*) FROM subcontract_orders WHERE status IN ('sent','partial') AND expected_date < ?", today)
         add("sc_late", late_sc, "dërgesa te kooperantët me vonesë", "subcontract", "urgent", "Duhej të ishin kthyer")
         add("sc_open", one("SELECT COUNT(*) FROM subcontract_orders WHERE status IN ('sent','partial')") - late_sc,
@@ -3895,19 +3954,51 @@ def decide_count(cid, action):
         if c["status"] != "pending":
             raise ApiError("Ky numërim është vendosur tashmë")
         mid = None
+        reason = count_reason(request.get_json(silent=True) or {}) or c["reason"]
         if action == "approve":
             now_loc, now_lot = balance(db, c["product_id"], c["location_id"]), balance(db, c["product_id"], c["location_id"], c["lot"])
             if now_loc + c["delta"] < -1e-9 or (c["lot"] and now_lot + c["delta"] < -1e-9):
                 raise ApiError("Stoku ka ndryshuar që nga numërimi dhe korrigjimi do ta çonte nën zero. Refuzojeni dhe numëroni përsëri.")
-            note = (c["note"] + " | " if c["note"] else "") + \
+            note = reason_note(c["note"], reason) + \
                 f"Stocktake: counted {c['counted']:g}, system had {c['system_qty']:g} (approved by {g.user['username']})"
             mid = insert_movement(db, c["product_id"], c["location_id"], "ADJUST", c["delta"], c["lot"], c["reference"], note, c["operator"])
-            db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                       (c["product_id"], c["location_id"], c["lot"], c["system_qty"], c["counted"], mid, c["operator"], c["created_at"]))
-        db.execute("UPDATE pending_counts SET status=?, decided_by=?, decided_at=datetime('now','localtime'), movement_id=? WHERE id=?",
-                   ("approved" if action == "approve" else "rejected", g.user["username"], mid, cid))
+            db.execute("INSERT INTO counts(product_id, location_id, lot, system_qty, counted, movement_id, operator, created_at, reason) VALUES (?,?,?,?,?,?,?,?,?)",
+                       (c["product_id"], c["location_id"], c["lot"], c["system_qty"], c["counted"], mid, c["operator"], c["created_at"], reason))
+        db.execute("UPDATE pending_counts SET status=?, decided_by=?, decided_at=datetime('now','localtime'), movement_id=?, reason=? WHERE id=?",
+                   ("approved" if action == "approve" else "rejected", g.user["username"], mid, reason, cid))
         sku = db.execute("SELECT sku FROM products WHERE id=?", (c["product_id"],)).fetchone()["sku"]
-        audit(db, "stocktake", cid, action, sku, delta=c["delta"], value=c["value"], counted_by=c["operator"])
+        audit(db, "stocktake", cid, action, sku, delta=c["delta"], value=c["value"], counted_by=c["operator"], reason=reason)
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+    return jsonify(ok=True)
+
+
+@app.get("/api/stocktake/reasons")
+def stocktake_reasons():
+    return jsonify([{"code": k, "label": v} for k, v in COUNT_REASONS.items()])
+
+
+@app.post("/api/counts/<int:cid>/reason")
+def set_count_reason(cid):
+    """Explain a count difference afterwards (a blind count, or found out later). Admins any count; the person who
+    counted their own, for 7 days. The booked movement stays as it is - only the explanation changes."""
+    db = get_db()
+    d = request.get_json(force=True) or {}
+    reason = count_reason(d)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        c = db.execute("""SELECT c.*, p.sku, julianday('now','localtime') - julianday(c.created_at) AS age FROM counts c
+                          JOIN products p ON p.id=c.product_id WHERE c.id=?""", (cid,)).fetchone()
+        if not c:
+            raise ApiError("Numërimi nuk u gjet", 404)
+        if g.user["role"] != "admin" and (c["operator"] != g.user["username"] or c["age"] > 7):
+            raise ApiError("Arsyen e ndryshon administratori ose ai që numëroi (brenda 7 ditëve)", 403)
+        if abs(c["counted"] - c["system_qty"]) < 0.0005:
+            raise ApiError("Ky numërim përputhet me sistemin - nuk ka diferencë për të shpjeguar")
+        db.execute("UPDATE counts SET reason=? WHERE id=?", (reason, cid))
+        audit(db, "stocktake", cid, "reason", c["sku"], **diff({"reason": c["reason"]}, {"reason": reason}, ["reason"]))
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")

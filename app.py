@@ -3589,7 +3589,8 @@ def weight_diff(kg_sent, qty_sent, qty_back, kg_back):
     if not qty_back or not kg_back or not kg_sent or not qty_sent:
         return None
     expect = kg_sent * qty_back / qty_sent
-    return round((kg_back - expect) / expect * 100, 1)
+    pct = (kg_back - expect) / expect * 100
+    return math.copysign(math.floor(abs(pct) * 10 + 0.5) / 10, pct)   # half up, as the page rounds it
 
 
 def refresh_sc_status(db, sc_id):

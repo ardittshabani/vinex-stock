@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import date, timedelta
 
 _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
@@ -2274,3 +2275,97 @@ class ScriptTests(unittest.TestCase):
         db.execute("DELETE FROM movements WHERE product_id=?", (pid,)); db.execute("DELETE FROM stock_balances WHERE product_id=?", (pid,))
         db.execute("DELETE FROM products WHERE id=?", (pid,))
         db.close()
+
+
+class RoutingTests(unittest.TestCase):
+    """Routings: steps with machine times, cost per operation, norm operations from the routing, machine load by week."""
+
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "routing_steps", "routings", "work_centers", "lot_status", "inspection_results", "inspections", "inspection_plans",
+                  "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history", "movements",
+                  "sc_returns", "sc_lines", "subcontract_orders", "complaints", "deliveries", "so_lines", "sales_orders", "production_orders",
+                  "customers", "po_lines", "purchase_orders", "products", "locations", "suppliers", "operations"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.execute("DELETE FROM users WHERE username != 'admin'")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.bolt = self.c.post("/api/products", json={"sku": "HB-M8", "name": "Hex bolt M8x40", "unit": "pcs", "kg_per_1000": 20}).get_json()["id"]
+        self.nut = self.c.post("/api/products", json={"sku": "NUT-M8", "name": "Nut M8", "unit": "pcs"}).get_json()["id"]
+        op = lambda name, charge, rate: self.c.post("/api/costing/operations", json={"name": name, "charge": charge, "rate": rate}).get_json()["id"]
+        self.heading, self.rolling, self.zinc = op("Heading", "hour", 30), op("Thread rolling", "hour", 25), op("Zinc plating", "kg", 0.5)
+        wc = lambda name, h: self.c.post("/api/work-centers", json={"name": name, "hours_per_week": h}).get_json()["id"]
+        self.press, self.roller = wc("Press 1", 40), wc("Roller 2", 20)
+        self.c.post("/api/users", json={"username": "eng7", "password": "engineer-pw-7", "role": "engineer"})
+        self.c.post("/api/users", json={"username": "op7", "password": "operator-pw-7", "role": "staff"})
+        self.eng, self.op = client_as("eng7", "engineer-pw-7"), client_as("op7", "operator-pw-7")
+
+    def tearDown(self):
+        db = stock.connect()
+        for t in ("routing_steps", "routings", "work_centers"):
+            db.execute(f"DELETE FROM {t}")
+        db.close()
+
+    def routing(self):
+        return {"batch_qty": 10000, "steps": [
+            {"operation_id": self.heading, "work_center_id": self.press, "setup_min": 60, "per_hour": 2000},
+            {"operation_id": self.rolling, "work_center_id": self.roller, "setup_min": 30, "per_hour": 4000},
+            {"operation_id": self.zinc, "note": "Kooperant"}]}
+
+    def test_routing_cost_per_operation_and_norm(self):
+        self.assertEqual(self.op.post(f"/api/routings/{self.bolt}", json=self.routing()).status_code, 403)
+        bad = self.routing()
+        bad["steps"][0]["per_hour"] = ""
+        r = self.eng.post(f"/api/routings/{self.bolt}", json=bad)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("në orë", r.get_json()["error"])
+        r = self.eng.post(f"/api/routings/{self.bolt}", json=self.routing())
+        self.assertEqual(r.status_code, 200, r.get_json())
+        d = r.get_json()
+        # hours per 1,000 with setup spread over 10,000: heading 0.5 + 0.1, rolling 0.25 + 0.05
+        self.assertEqual([s["norm_qty"] for s in d["steps"]], [0.6, 0.3, 1.0])
+        self.assertEqual([round(s["cost"] * 1000, 4) for s in d["steps"]], [18.0, 7.5, 10.0])
+        self.assertAlmostEqual(d["operations_cost"] * 1000, 35.5, places=6)
+        self.assertEqual(d["hours_per_1000"], 0.75)
+        self.assertIsNone(d["norm_operations_cost"])
+        # the routing's operations go into a norm and give the same operations cost
+        n = self.eng.post("/api/costing/norms", json={"product_id": self.bolt, "operations": d["norm_operations"]}).get_json()
+        self.c.post(f"/api/costing/norms/{n['id']}/approve", json={})
+        d = self.c.get(f"/api/routings/{self.bolt}").get_json()
+        self.assertAlmostEqual(d["norm_operations_cost"], d["operations_cost"], places=8)
+        lst = self.c.get("/api/routings").get_json()
+        self.assertEqual([(x["sku"], x["steps"], x["work_centers"]) for x in lst], [("HB-M8", 3, ["Press 1", "Roller 2"])])
+        self.assertEqual(self.c.get("/api/work-centers").get_json()[0]["products"], 1)
+        # no steps removes the routing
+        self.eng.post(f"/api/routings/{self.bolt}", json={"steps": []})
+        self.assertEqual(self.c.get("/api/routings").get_json(), [])
+
+    def test_capacity_by_week_and_due_dates(self):
+        self.eng.post(f"/api/routings/{self.bolt}", json=self.routing())
+        today = date.today()
+        mk = lambda pid, qty, due=None: self.c.post("/api/production", json={"product_id": pid, "qty": qty, "due_date": due}).get_json()["id"]
+        a = mk(self.bolt, 60000)                                            # no date: this week
+        b = mk(self.bolt, 20000, today.isoformat())                         # this week
+        mk(self.bolt, 10000, (today + timedelta(days=21)).isoformat())      # in three weeks
+        mk(self.nut, 5000)                                                  # no routing
+        self.assertEqual(self.c.post("/api/production", json={"product_id": self.bolt, "qty": 1, "due_date": "31.12"}).status_code, 400)
+        cap = self.c.get("/api/capacity?weeks=4").get_json()
+        press = next(w for w in cap["work_centers"] if w["name"] == "Press 1")
+        roller = next(w for w in cap["work_centers"] if w["name"] == "Roller 2")
+        self.assertEqual([c["hours"] for c in press["weeks"]], [42.0, 0, 0, 6.0])     # (1 + 30) + (1 + 10); 1 + 5
+        self.assertEqual([c["over"] for c in press["weeks"]], [True, False, False, False])
+        self.assertEqual(roller["weeks"][0]["hours"], 21.0)                            # (0.5 + 15) + (0.5 + 5)
+        self.assertEqual(press["weeks"][0]["pct"], 105)
+        self.assertEqual([u["sku"] for u in cap["unrouted"]], ["NUT-M8"])
+        today_items = {i["key"]: i["count"] for i in self.c.get("/api/today").get_json()["items"]}
+        self.assertEqual(today_items.get("cap_over"), 2)
+        self.assertEqual(today_items.get("no_routing"), 1)
+        # moving an order to next week levels the load; engineers cannot move orders
+        self.assertEqual(self.eng.post(f"/api/production/{b}/due", json={"due_date": (today + timedelta(days=7)).isoformat()}).status_code, 403)
+        self.c.post(f"/api/production/{b}/due", json={"due_date": (today + timedelta(days=7)).isoformat()})
+        press = next(w for w in self.c.get("/api/capacity?weeks=4").get_json()["work_centers"] if w["name"] == "Press 1")
+        self.assertEqual([c["hours"] for c in press["weeks"]][:2], [31.0, 11.0])
+        self.assertNotIn("cap_over", {i["key"] for i in self.c.get("/api/today").get_json()["items"]})
+        o = self.c.get(f"/api/production/{a}").get_json()
+        self.assertEqual([(s["operation"], s["hours"]) for s in o["routing"]], [("Heading", 31.0), ("Thread rolling", 15.5), ("Zinc plating", 0)])

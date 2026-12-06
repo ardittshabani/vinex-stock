@@ -218,6 +218,16 @@
   @media (max-width:760px) { .polines tr.grp, .polines tr.full { display:block; margin:6px 0 8px; } .polines tr.grp td, .polines tr.full td { display:block; } }
   .polines tr.bad input { border-color:var(--out); background:var(--out-bg); }
   .polines tr.dim td { opacity:.6; }
+  .loadgrid { width:100%; border-collapse:collapse; }
+  .loadgrid th, .loadgrid td { padding:8px 10px; border-bottom:1px solid var(--line-2); text-align:left; vertical-align:top; min-width:104px; }
+  .loadgrid thead th { font-size:10.5px; color:var(--muted); font-weight:500; white-space:nowrap; }
+  .loadgrid tbody th { font-weight:600; position:sticky; left:0; background:var(--surface); min-width:140px; }
+  .load { height:8px; background:var(--line-2); border-radius:4px; overflow:hidden; margin:3px 0 4px; }
+  .load .bar { height:100%; background:var(--ok); } .load.high .bar { background:var(--low); } .load.over .bar { background:var(--out); }
+  @media (max-width:760px) { .rtsteps td[data-n] { display:none; } .rtsteps tr:not(.full) { grid-template-columns:1fr 1fr 44px; align-items:end; }
+    .rtsteps tr:not(.full) td:nth-child(2), .rtsteps tr:not(.full) td:nth-child(3) { grid-column:1 / -1; }
+    .rtsteps td.q[data-label]::before { content:attr(data-label); display:block; font-size:10.5px; color:var(--muted); margin-bottom:3px; }
+    .rtsteps td[data-c] { order:1; grid-column:1 / -1; text-align:left; } .rtsteps td[data-c]:not(:empty)::before { content:attr(data-label) ": "; color:var(--muted); } }
   details.morefields { margin:-2px 0 10px; } details.morefields > summary { cursor:pointer; color:var(--accent); font-weight:500; padding:4px 0; }
   #toast .toast-act { margin-left:10px; background:none; border:1px solid rgba(255,255,255,.5); color:#fff; border-radius:3px; padding:3px 10px; font:inherit; font-weight:600; cursor:pointer; }
   body.flash-ok::after, body.flash-bad::after { content:""; position:fixed; inset:0; pointer-events:none; z-index:100; animation:flash .45s ease-out forwards; }
@@ -458,6 +468,7 @@ const ICONS = {
   factory: '<path d="M3 20.5V10l5.5 3.2V10l5.5 3.2V5.5h7v15z"/><path d="M7 17h2M12 17h2M17 17h1.5"/>',
   tag: '<path d="M3.5 12.5 12 4h7.5v7.5L11 20z"/><circle cx="15.5" cy="8.5" r="1.4"/>',
   flag: '<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>',
+  gauge: '<path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4-6"/>',
   shield: '<path d="M12 3 19 6v5.5c0 4.3-3 7.8-7 9.5-4-1.7-7-5.2-7-9.5V6z"/><path d="m8.8 12 2.2 2.2 4.2-4.4"/>',
   wrench: '<path d="M14.5 6.5a4 4 0 0 0 5 5l-8.5 8.5a2.1 2.1 0 0 1-3-3l8.5-8.5a4 4 0 0 1-2-2z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/>',
@@ -536,7 +547,7 @@ const state = { tab: 'dashboard', user: null, users: [], products: [], locations
   stockSort: { key: 'sku', dir: 1 }, movQ: '', movKind: '', movProduct: null,
   lead: store.get('vinex.lead', 14), insView: store.get('vinex.insView', 'reorder'), window: store.get('vinex.window', 90), insAll: false };
 const TABS = [['dashboard','Ballina','home','Stoku'],['stock','Lista e stokut','stock','Stoku'],['movements','Lëvizjet','moves','Stoku'],['counting','Plani i numërimit','clip','Stoku'],
-              ['production','Urdhrat e prodhimit','factory','Prodhimi'],['quality','Cilësia','shield','Prodhimi'],['complaints','Ankesat e klientëve','flag','Prodhimi'],['subcontract','Kooperantët','truck','Prodhimi'],['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
+              ['production','Urdhrat e prodhimit','factory','Prodhimi'],['quality','Cilësia','shield','Prodhimi'],['complaints','Ankesat e klientëve','flag','Prodhimi'],['subcontract','Kooperantët','truck','Prodhimi'],['capacity','Proceset dhe kapaciteti','gauge','Prodhimi'],['products','Artikujt','products','Katalogu'],['locations','Lokacionet','locations','Katalogu'],
               ['an-overview','Përmbledhja','insights','Analitika'],['an-product','Analiza e artikullit','trend','Analitika'],
               ['an-reorder','Riporositja dhe lënda e parë','cart','Analitika'],['an-value','Vlera dhe qarkullimi','coins','Analitika'],
               ['an-activity','Aktiviteti i magazinës','pulse','Analitika'],['an-customers','Klientët','person','Analitika'],['an-ml','Parashikimi (ML)','trend','Analitika'],['an-stocktake','Saktësia e inventarizimit','clip','Analitika'],
@@ -2344,6 +2355,152 @@ function print8D(k) {
   w.document.close(); w.focus(); setTimeout(() => printWin(w), 300);
 }
 
+/* ---------- routings and machine load ---------- */
+const fmtH = h => h == null ? '—' : fmt(Math.round(h * 10) / 10) + ' orë';
+function loadCell(c, hpw) {
+  if (!c.hours) return '<span class="muted">—</span>';
+  const pct = c.pct ?? 100, cls = c.over ? 'over' : pct >= 85 ? 'high' : '';
+  return `<div class="load ${cls}"><div class="bar" style="width:${Math.min(100, pct)}%"></div></div><div class="small ${c.over ? 'late' : ''}">${fmt(Math.round(c.hours * 10) / 10)} / ${fmt(hpw)} orë${c.pct != null ? ` · ${c.pct}%` : ''}</div>`;
+}
+async function viewCapacity() {
+  const [cap, wcs, rts] = await Promise.all([api('/capacity?weeks=' + (state.capWeeks || 8)), api('/work-centers'), api('/routings')]);
+  state.workCenters = wcs;
+  const over = cap.work_centers.reduce((n, w) => n + w.weeks.filter(c => c.over).length, 0);
+  const wkLabel = (s, i) => i === 0 ? 'Kjo javë' : i === 1 ? 'Java tjetër' : 'Java ' + dmy(s);
+  $('#view').innerHTML = phead('Proceset dhe kapaciteti', 'Hapat e prodhimit për çdo artikull, me kohët e makinave, dhe ngarkesa e makinave javë pas jave',
+    `${canPropose() ? `<button class="btn" id="rtnew">${icon('plus')}Proces për artikull</button>` : ''}${isAdmin() ? `<button class="btn primary" onclick="workCenterDialog()">${icon('plus')}Makinë e re</button>` : ''}`) + `
+    <div class="strip" style="--n:4">
+      <div><div class="v">${wcs.filter(w => w.active).length}</div><div class="l">Makina / linja aktive</div></div>
+      <div><div class="v">${rts.length}</div><div class="l">Artikuj me proces teknologjik</div></div>
+      <div class="${over ? 'bad' : ''}"><div class="v">${over}</div><div class="l">Javë makine të mbingarkuara (${cap.weeks.length} javët e ardhshme)</div></div>
+      <div class="${cap.unrouted.length ? 'warn' : ''}"><div class="v">${cap.unrouted.length}</div><div class="l">Urdhra të hapur pa proces: nuk hyjnë në ngarkesë</div></div>
+    </div>
+    <section class="panel tablewrap" style="margin-bottom:14px"><div class="ph"><h2>Ngarkesa e makinave</h2>
+      <div class="seg" role="group" aria-label="Periudha">${[4, 8, 12].map(n => `<button data-cw="${n}" class="${(state.capWeeks || 8) === n ? 'on' : ''}">${n} javë</button>`).join('')}</div></div>
+      ${cap.work_centers.length ? `<table class="loadgrid"><thead><tr><th data-nosort>Makina</th>${cap.weeks.map((s, i) => `<th data-nosort>${wkLabel(s, i)}</th>`).join('')}<th data-nosort>Më vonë</th></tr></thead><tbody>
+        ${cap.work_centers.map(w => `<tr><th scope="row">${esc(w.name)}<div class="sub">${fmt(w.hours_per_week)} orë/javë</div></th>
+          ${w.weeks.map((c, i) => `<td data-label="${wkLabel(cap.weeks[i], i)}" ${c.orders.length ? `title="${esc(c.orders.map(o => `${o.number} ${o.sku}: ${fmt(o.hours)} orë`).join('\n'))}"` : ''}>${loadCell(c, w.hours_per_week)}</td>`).join('')}
+          <td data-label="Më vonë" class="small">${w.later ? fmtH(w.later) : '—'}</td></tr>`).join('')}</tbody></table>`
+      : `<div class="empty"><b>Ende pa makina</b>${isAdmin() ? 'Shtoni makinat ose linjat me orët që punojnë në javë (turne × orë × ditë), p.sh. Presa NH-2: 2 turne × 8 orë × 5 ditë = 80 orë.' : 'Administratori shton makinat dhe orët e tyre.'}</div>`}
+      <p class="muted small" style="padding:0 12px 10px">Orët e një urdhri bien në javën e datës së përfundimit; pa datë, ose me datë të kaluar, në këtë javë. Urdhrat e filluar llogariten të plotë.</p></section>
+    ${cap.orders.length || cap.unrouted.length ? `<section class="panel tablewrap" style="margin-bottom:14px"><div class="ph"><h2>Urdhrat e hapur</h2></div><table class="cards"><thead><tr><th>Urdhri</th><th>Artikulli</th><th class="num">Sasia</th><th class="num">Orë makine</th><th>Përfundim deri më</th></tr></thead><tbody>
+      ${cap.orders.map(o => `<tr class="${o.late ? 'bad' : ''}"><td><button type="button" class="link sku" data-po="${o.id}">${esc(o.number)}</button><div class="sub">${PROD_STATUS[o.status][1]}</div></td>
+        <td data-label="Artikulli"><div class="sku">${esc(o.sku)}</div><div class="sub">${esc(o.name)}</div></td>
+        <td data-label="Sasia" class="num">${qtyU(o.qty, o.unit)}</td><td data-label="Orë makine" class="num">${fmtH(o.hours)}</td>
+        <td data-label="Përfundim">${isAdmin() ? `<input type="date" data-due="${o.id}" value="${esc(o.due_date || '')}" aria-label="Data e përfundimit për ${esc(o.number)}">` : o.due_date ? dmy(o.due_date) : '—'}${o.late ? ' <span class="pill out">Me vonesë</span>' : ''}</td></tr>`).join('')}
+      ${cap.unrouted.map(o => `<tr><td><button type="button" class="link sku" data-po="${o.id}">${esc(o.number)}</button></td><td data-label="Artikulli"><div class="sku">${esc(o.sku)}</div></td>
+        <td colspan="3" class="small">Pa proces teknologjik: ${canPropose() ? `<button type="button" class="link" data-rtsku="${esc(o.sku)}">shtoje</button>` : 'inxhinieri e shton'}</td></tr>`).join('')}</tbody></table></section>` : ''}
+    <section class="panel tablewrap" style="margin-bottom:14px"><div class="ph"><h2>Proceset teknologjike</h2></div>
+      ${rts.length ? `<table class="cards"><thead><tr><th>Artikulli</th><th class="num">Hapa</th><th>Makinat</th><th class="num">Orë / 1.000</th><th class="num">Operacionet / 1.000</th><th class="num">Sipas normës</th></tr></thead><tbody>
+        ${rts.map(r => { const k = r.unit === 'pcs' ? 1000 : 1, d = r.operations_cost != null && r.norm_operations_cost ? (r.operations_cost - r.norm_operations_cost) / r.norm_operations_cost * 100 : null;
+          return `<tr data-open="${r.id}"><td><div class="sku">${esc(r.sku)}</div><div class="sub">${esc(r.name)}</div></td><td data-label="Hapa" class="num">${r.steps}</td>
+          <td data-label="Makinat" class="small">${r.work_centers.map(esc).join(', ') || '—'}</td><td data-label="Orë / 1.000" class="num">${r.hours_per_1000 != null ? fmt(r.hours_per_1000) : '—'}</td>
+          <td data-label="Operacionet" class="num strong">${r.operations_cost != null ? fmt4(r.operations_cost * k) + ' €' : '—'}</td>
+          <td data-label="Sipas normës" class="num">${r.norm_operations_cost != null ? fmt4(r.norm_operations_cost * k) + ' €' : '<span class="muted">pa normë</span>'}${d != null && Math.abs(d) >= 0.5 ? `<div class="sub">${chg(d)}</div>` : ''}</td></tr>`; }).join('')}</tbody></table>`
+      : `<div class="empty"><b>Ende pa procese</b>${canPropose() ? 'Shtoni hapat e një artikulli: operacioni, makina, koha e përgatitjes dhe sa copë bën në orë.' : 'Inxhinierët shtojnë hapat e prodhimit për çdo artikull.'}</div>`}</section>
+    <section class="panel tablewrap"><div class="ph"><h2>Makinat dhe linjat</h2></div>
+      ${wcs.length ? `<table class="cards"><thead><tr><th>Makina</th><th class="num">Orë në javë</th><th class="num">Artikuj</th><th>Statusi</th><th></th></tr></thead><tbody>
+        ${wcs.map(w => `<tr class="${w.active ? '' : 'dim'}"><td><span class="strong">${esc(w.name)}</span>${w.note ? `<div class="sub">${esc(w.note)}</div>` : ''}</td>
+          <td data-label="Orë në javë" class="num">${fmt(w.hours_per_week)}</td><td data-label="Artikuj" class="num">${w.products}</td>
+          <td data-label="Statusi">${w.active ? '<span class="pill ok">Aktive</span>' : '<span class="pill off">Joaktive</span>'}</td>
+          <td class="rowacts">${isAdmin() ? `<button class="link" onclick="workCenterDialog(${w.id})">Ndrysho</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+      : '<div class="empty"><b>Ende pa makina</b></div>'}</section>
+    <details class="how"><summary>Si llogaritet</summary><ul>
+      <li><b>Procesi</b>: hapat me radhë. Për çdo hap: operacioni (tarifa vjen nga Operacionet dhe tarifat), makina, koha e përgatitjes (minuta, një herë për urdhër) dhe sa njësi bën në orë.</li>
+      <li><b>Orë për urdhër</b> = përgatitja + sasia ÷ njësi në orë. Hapat te kooperantët (veshje, trajtim termik) zakonisht nuk kanë makinë: kostoja llogaritet për kg, por nuk ngarkojnë makinat.</li>
+      <li><b>Kostoja për operacion</b> = orë për 1.000 × tarifa, ku përgatitja ndahet mbi sasinë e zakonshme të urdhrit. "Dërgo te norma" i kalon këto orë te norma teknike, që pastaj miratohet si zakonisht.</li></ul></details>`;
+  state.rowOpen = id => routingDialog(+id);
+  $$('[data-cw]').forEach(b => b.onclick = () => { state.capWeeks = +b.dataset.cw; viewCapacity(); });
+  $$('[data-po]').forEach(b => b.onclick = () => productionDialog(+b.dataset.po));
+  $$('[data-rtsku]').forEach(b => b.onclick = () => { const p = findProduct(b.dataset.rtsku); if (p) routingDialog(p.id); });
+  $$('[data-due]').forEach(i => i.onchange = async () => {
+    try { await api(`/production/${i.dataset.due}/due`, { method: 'POST', body: { due_date: i.value } }); toast('Data u ndryshua'); viewCapacity(); }
+    catch (e) { toast(e.message); }
+  });
+  $('#rtnew')?.addEventListener('click', () => {
+    const { form } = openDialog(`<form><h2>Proces për artikull</h2>
+      <div class="field"><label>Artikulli (shifra)</label><input name="sku" list="rtskus" autocomplete="off" required>
+      <datalist id="rtskus">${state.products.filter(p => p.active).map(p => `<option value="${esc(p.sku)}">${esc(p.name)}</option>`).join('')}</datalist></div>
+      <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Vazhdo</button></div></form>`,
+      v => { const p = findProduct(v.sku); if (!p) throw new Error('Artikulli nuk u gjet'); setTimeout(() => routingDialog(p.id)); });
+    form.sku.focus();
+  });
+}
+function workCenterDialog(id) {
+  const w = (state.workCenters || []).find(x => x.id === id) || { hours_per_week: 40, active: 1 };
+  openDialog(`<form><h2>${id ? 'Ndrysho makinën' : 'Makinë e re'}</h2>
+    <div class="field"><label>Emri</label><input name="name" required value="${esc(w.name)}" placeholder="p.sh. Presa kokëzuese NH-2"></div>
+    <div class="field"><label>Orë pune në javë</label><input name="hours_per_week" type="number" step="any" min="0" max="168" required value="${w.hours_per_week ?? ''}">
+      <div class="hint">Turne × orë × ditë, pa pushimet dhe mirëmbajtjen. P.sh. 2 × 8 × 5 = 80.</div></div>
+    <div class="field"><label>Shënim</label><input name="note" value="${esc(w.note)}"></div>
+    ${id ? `<div class="field row"><input type="checkbox" id="wact" ${w.active ? 'checked' : ''}><label for="wact">Aktive</label></div>` : ''}
+    <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj</button></div></form>`,
+    async (v, f) => {
+      await api(id ? '/work-centers/' + id : '/work-centers', { method: 'POST', body: { ...v, active: id ? $('#wact', f).checked : true } });
+      toast('Makina u ruajt');
+    });
+}
+async function routingDialog(pid) {
+  const [d, ops, wcs] = await Promise.all([api('/routings/' + pid), api('/costing/operations'), api('/work-centers')]);
+  const p = d.product, ro = !canPropose(), k = p.unit === 'pcs' ? 1000 : 1, per = p.unit === 'pcs' ? '1.000 copë' : UNIT(p.unit);
+  const usedOps = new Set(d.steps.map(s => s.operation_id)), usedWc = new Set(d.steps.map(s => s.work_center_id));
+  const opList = ops.filter(o => o.active || usedOps.has(o.id)), wcList = wcs.filter(w => w.active || usedWc.has(w.id));
+  const stepRow = (s, i) => `<tr><td class="small muted" data-n>${i + 1}</td>
+    <td><select name="op" aria-label="Operacioni">${'<option value="">—</option>' + opList.map(o => `<option value="${o.id}" ${o.id === s.operation_id ? 'selected' : ''}>${esc(o.name)} (${fmt4(o.rate)} ${CHARGE[o.charge][0]})</option>`).join('')}</select></td>
+    <td><select name="wc" aria-label="Makina"><option value="">— pa makinë —</option>${wcList.map(w => `<option value="${w.id}" ${w.id === s.work_center_id ? 'selected' : ''}>${esc(w.name)}</option>`).join('')}</select></td>
+    <td class="q" data-label="Përgatitja (min)"><input name="setup" type="number" min="0" step="any" value="${s.setup_min || ''}" aria-label="Përgatitja, minuta" placeholder="min përgatitje"></td>
+    <td class="q" data-label="Njësi në orë"><input name="ph" type="number" min="0" step="any" value="${s.per_hour ?? ''}" aria-label="Njësi në orë" placeholder="njësi / orë"></td>
+    <td class="num small" data-c data-label="€ / ${per}"></td>
+    <td><button type="button" class="btn" data-rm aria-label="Hiq hapin">&times;</button></td></tr>
+    <tr class="full"><td></td><td colspan="6"><input name="snote" value="${esc(s.note || '')}" placeholder="Shënim: vegla, kalibri, kooperanti..." aria-label="Shënim për hapin ${i + 1}"></td></tr>`;
+  const { form } = openDialog(`<form><h2>Procesi teknologjik · ${esc(p.sku)}</h2>
+    <p class="muted" style="margin:-6px 0 10px">${esc(p.name)}${d.updated_at ? ` · ndryshuar ${esc(when(d.updated_at))} nga ${esc(d.updated_by)}` : ''}</p>
+    <fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
+    <div class="two"><div class="field"><label>Sasia e zakonshme e urdhrit (${esc(UNIT(p.unit))})</label><input name="batch_qty" type="number" min="0" step="any" value="${d.batch_qty ?? ''}">
+      <div class="hint">Koha e përgatitjes ndahet mbi këtë sasi në koston për njësi.</div></div>
+      <div class="field"><label>Shënim</label><input name="note" value="${esc(d.note || '')}"></div></div>
+    <table class="polines rtsteps"><thead><tr><th>#</th><th>Operacioni</th><th>Makina</th><th>Përgatitja (min)</th><th>Njësi në orë</th><th class="num">€ / ${per}</th><th></th></tr></thead>
+      <tbody id="rtbody">${(d.steps.length ? d.steps : [{}]).map(stepRow).join('')}</tbody></table>
+    ${opList.length ? `<button type="button" class="btn" id="rtadd">${icon('plus')}Shto hap</button>` : `<p class="muted small">Ende pa operacione: ${isAdmin() ? 'shtojini' : 'administratori i shton'} te Operacionet dhe tarifat.</p>`}
+    </fieldset>
+    <div id="rtsum" class="note" style="margin-top:10px"></div>
+    <div class="err" id="rterr" role="alert" hidden></div>
+    <div class="actions" style="flex-wrap:wrap"><button type="button" class="btn" data-cancel>${ro ? 'Mbyll' : 'Anulo'}</button>
+      ${ro ? '' : `<button type="button" class="btn" data-rtnorm>Ruaj dhe dërgo te norma</button><button class="btn primary">Ruaj procesin</button>`}</div></form>`,
+    async () => { await save(); toast('Procesi u ruajt'); });
+  wideDialog();
+  const body = $('#rtbody', form);
+  const rows = () => $$('tr:not(.full)', body);
+  const steps = () => rows().map(tr => ({ operation_id: $('[name=op]', tr).value, work_center_id: $('[name=wc]', tr).value, setup_min: $('[name=setup]', tr).value,
+    per_hour: $('[name=ph]', tr).value, note: $('[name=snote]', tr.nextElementSibling).value }));
+  const save = () => api('/routings/' + pid, { method: 'POST', body: { batch_qty: form.batch_qty.value, note: form.note.value, steps: steps() } });
+  const calc = () => {   // the same arithmetic as the server, for a live view; the server's figures count when saved
+    const batch = +form.batch_qty.value || 0, w = p.unit === 'kg' ? 1 : p.kg_per_1000 ? p.kg_per_1000 / 1000 : null;
+    let total = 0, hours = 0, missing = false;
+    rows().forEach((tr, i) => {
+      $('[data-n]', tr).textContent = i + 1;
+      const o = ops.find(x => x.id === +$('[name=op]', tr).value), ph = +$('[name=ph]', tr).value, su = +$('[name=setup]', tr).value || 0, cell = $('[data-c]', tr);
+      let c = null;
+      if (o?.charge === 'hour') { if (ph) { const h = 1000 / ph + (batch ? su / 60 * 1000 / batch : 0); c = o.rate * h / 1000; } else missing = true; }
+      else if (o?.charge === 'kg') c = w != null ? o.rate * w : null;
+      else if (o) c = o.rate / 1000;
+      if (ph) hours += 1000 / ph;
+      cell.textContent = c != null ? fmt4(c * k) : o ? '—' : '';
+      total += c || 0;
+    });
+    $('#rtsum').innerHTML = `Operacionet: <b>${fmt4(total * k)} €</b> për ${per} · ${fmt(Math.round(hours * 1000) / 1000)} orë makine për 1.000 (pa përgatitjen)${d.norm_operations_cost != null ? ` · në normën e miratuar: ${fmt4(d.norm_operations_cost * k)} €` : ' · ende pa normë të miratuar'}${missing ? '<br><span class="late">Operacionet për orë kanë nevojë për njësi në orë.</span>' : ''}`;
+  };
+  form.addEventListener('input', calc); form.addEventListener('change', calc);
+  body.addEventListener('click', e => { const b = e.target.closest('[data-rm]'); if (!b) return;
+    const tr = b.closest('tr'); if (rows().length > 1) { tr.nextElementSibling.remove(); tr.remove(); } else { $$('input,select', tr).forEach(x => x.value = ''); tr.nextElementSibling.querySelector('input').value = ''; } calc(); });
+  $('#rtadd', form)?.addEventListener('click', () => { body.insertAdjacentHTML('beforeend', stepRow({}, rows().length)); calc(); $$('[name=op]', body).at(-1).focus(); });
+  $('[data-rtnorm]', form)?.addEventListener('click', async () => {
+    try { const r = await save(); $('#dlg').close(); toast('Procesi u ruajt'); normDialog(pid, r.norm_operations); }
+    catch (e) { const el = $('#rterr'); el.textContent = e.message; el.hidden = false; }
+  });
+  calc();
+}
+
 /* ---------- purchase orders ---------- */
 const PO_STATUS = { draft: ['off', 'Skicë'], ordered: ['info', 'Porositur'], partial: ['low', 'Pjesërisht pranuar'],
                     received: ['ok', 'Pranuar'], closed: ['off', 'Mbyllur pa u plotësuar'], cancelled: ['off', 'Anuluar'] };
@@ -2981,11 +3138,12 @@ async function viewCosting() {
   $$('[data-cf]').forEach(b => b.onclick = () => { state.costFilter = b.dataset.cf; viewCosting(); });
 }
 
-async function normDialog(pid) {
+async function normDialog(pid, fromRouting) {
   const [d, ops] = await Promise.all([api('/costing/product/' + pid), api('/costing/operations')]);
   const p = d.product, cur = d.pending || d.approved;
   const mat = state.products.find(x => x.id === p.material_id);
-  const base = cur || { material_sku: mat?.sku || '', material_per_1000: p.material_per_1000, scrap_pct: 3, overhead_pct: 10, kg_per_1000: p.kg_per_1000, operations: [] };
+  const base0 = cur || { material_sku: mat?.sku || '', material_per_1000: p.material_per_1000, scrap_pct: 3, overhead_pct: 10, kg_per_1000: p.kg_per_1000, operations: [] };
+  const base = fromRouting ? { ...base0, operations: fromRouting } : base0;
   const activeOps = ops.filter(o => o.active || base.operations.some(x => x.operation_id === o.id));
   const opRow = o => `<tr><td><select name="op">${'<option value="">—</option>' + activeOps.map(x => `<option value="${x.id}" ${x.id === o.operation_id ? 'selected' : ''}>${esc(x.name)} (${fmt4(x.rate)} ${CHARGE[x.charge][0]})</option>`).join('')}</select></td>
     <td class="q"><input name="opq" type="number" step="any" min="0" value="${o.qty ?? ''}"><div class="sub" data-hint></div></td><td class="c"></td>
@@ -2997,6 +3155,8 @@ async function normDialog(pid) {
   const { form } = openDialog(`<form><h2>Norma teknike · ${esc(p.sku)}</h2>
     <p class="muted" style="margin:-6px 0 10px">${esc(p.name)} · kostoja për ${p.unit === 'pcs' ? '1.000 copë' : '1 ' + esc(UNIT(p.unit))}. ${d.approved ? `Norma e miratuar: ${esc(when(d.approved.decided_at))} nga ${esc(d.approved.decided_by)}, standardi ${ucost(p.standard_cost, p.unit)}.` : 'Ende pa normë të miratuar.'}</p>
     ${pendingBox}
+    ${fromRouting ? '<div class="note">Operacionet u morën nga procesi teknologjik (orë për 1.000 me përgatitjen e ndarë). Kontrolloni dhe dërgojeni për miratim.</div>' : ''}
+    <p style="margin:0 0 8px"><button type="button" class="link" data-nroute>${icon('gauge')}Procesi teknologjik</button></p>
     <fieldset ${ro ? 'disabled' : ''} style="border:0;padding:0;margin:0">
     <div class="two"><div class="field"><label>Lënda e parë (shifra)</label><input name="material_sku" list="nmats" autocomplete="off" value="${esc(base.material_sku || '')}" placeholder="p.sh. RM-10B21-8">
         <datalist id="nmats">${state.products.filter(x => x.id !== p.id && x.active).map(x => `<option value="${esc(x.sku)}">${esc(x.name)}</option>`).join('')}</datalist></div>
@@ -3045,6 +3205,7 @@ async function normDialog(pid) {
     try { await api(`/costing/norms/${d.pending.id}/${action}`, { method: 'POST', body: { note } }); $('#dlg').close(); toast(action === 'approve' ? 'Norma u miratua' : 'Norma u refuzua'); show(); }
     catch (e) { toast(e.message); }
   };
+  $('[data-nroute]', form)?.addEventListener('click', () => routingDialog(p.id));
   $('[data-napp]', form)?.addEventListener('click', decide('approve'));
   $('[data-nrej]', form)?.addEventListener('click', decide('reject'));
   hints(); matLabel(); preview();
@@ -3458,10 +3619,11 @@ function productionNewDialog() {
     <div class="field"><label>Artikulli që prodhohet</label><select name="product_id" required>${made.map(p => `<option value="${p.id}">${esc(productLabel(p))}</option>`).join('')}</select></div>
     <div class="two"><div class="field"><label>Sasia</label><input name="qty" type="number" min="1" step="any" inputmode="decimal" required></div>
       <div class="field"><label>Shënim (klienti, porosia)</label><input name="note"></div></div>
+    <div class="field"><label>Përfundim deri më</label><input name="due_date" type="date"><div class="hint">Për ngarkesën e makinave: orët bien në javën e kësaj date.</div></div>
     <div class="hint" id="pneed"></div>
     <div class="actions"><button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary" ${made.length ? '' : 'disabled'}>Planifiko urdhrin</button></div></form>`,
     async v => {
-      const r = await api('/production', { method: 'POST', body: { product_id: +v.product_id, qty: v.qty, note: v.note, client_id: cid } });
+      const r = await api('/production', { method: 'POST', body: { product_id: +v.product_id, qty: v.qty, note: v.note, due_date: v.due_date, client_id: cid } });
       toast(`${r.number} u planifikua`); state.tab = 'production';
     });
   const need = () => {
@@ -3499,9 +3661,15 @@ async function productionDialog(id) {
     <dl class="kv" style="margin-top:14px">
       ${o.material_sku ? `<dt>Lënda sipas normës</dt><dd>${qtyU(o.material_planned, o.material_unit)} ${esc(o.material_sku)} për ${fmt(o.qty)} ${esc(UNIT(o.unit))}</dd>
       <dt>Lënda e marrë</dt><dd>${o.material_used ? qtyU(o.material_used, o.material_unit) : '—'}</dd>` : ''}
+      ${o.due_date ? `<dt>Përfundim deri më</dt><dd class="${['planned', 'started'].includes(o.status) && o.due_date < new Date().toISOString().slice(0, 10) ? 'late' : ''}">${dmy(o.due_date)}</dd>` : ''}
       ${o.produced_qty != null ? `<dt>Prodhuar</dt><dd>${qtyU(o.produced_qty, o.unit)}</dd>` : ''}
       ${o.yield_pct != null ? `<dt>Rendimenti</dt><dd class="${o.yield_pct < 90 ? 'late' : ''}">${fmt(o.yield_pct)}% <span class="muted small">(lënda sipas normës për sasinë e prodhuar ÷ lënda e marrë)</span></dd>` : ''}
     </dl>
+    ${o.routing.length ? `<h3 class="small" style="margin:14px 0 6px">Procesi · ${fmtH(o.routing.reduce((a, s) => a + s.hours, 0))} për ${fmt(o.qty)} ${esc(UNIT(o.unit))}</h3>
+      <div class="tablewrap"><table><thead><tr><th>#</th><th>Operacioni</th><th>Makina</th><th class="num">Orë</th></tr></thead><tbody>
+      ${o.routing.map((s, i) => `<tr><td>${i + 1}</td><td>${esc(s.operation)}${s.note ? `<div class="sub">${esc(s.note)}</div>` : ''}</td><td>${esc(s.work_center || '—')}</td>
+        <td class="num">${s.hours ? fmt(s.hours) : '—'}${s.setup_min ? `<div class="sub">${fmt(s.setup_min)} min përgatitje</div>` : ''}</td></tr>`).join('')}</tbody></table></div>`
+      : canPropose() ? `<p class="small muted" style="margin-top:12px">Ky artikull nuk ka proces teknologjik. <button type="button" class="link" data-proute>Shtoje</button></p>` : ''}
     <div class="actions" style="flex-wrap:wrap">
       ${isAdmin() && o.status === 'planned' ? '<button type="button" class="btn" data-pcancel style="margin-right:auto">Anulo urdhrin</button>' : ''}
       <button class="btn">Mbyll</button>
@@ -3509,6 +3677,7 @@ async function productionDialog(id) {
       ${canMove() && o.status === 'started' ? '<button type="button" class="btn primary" data-pfinish>Përfundo: prano produktin</button>' : ''}</div></form>`;
   wideDialog();
   $('[data-pstart]', dlg)?.addEventListener('click', () => productionStartDialog(o));
+  $('[data-proute]', dlg)?.addEventListener('click', () => routingDialog(o.product_id));
   $('[data-pfinish]', dlg)?.addEventListener('click', () => productionFinishDialog(o));
   $('[data-pcancel]', dlg)?.addEventListener('click', async () => {
     if (!confirm(`Të anulohet ${o.number}?`)) return;
@@ -3575,7 +3744,7 @@ const VIEWS = { dashboard: viewDashboard, stock: viewStock,
   'an-overview': viewAnOverview, 'an-product': viewAnProduct, 'an-activity': viewAnActivity, 'an-stocktake': viewAnStocktake,
   'an-reorder': () => { state.insView = 'reorder'; return viewInsights(); }, 'an-value': () => { state.insView = 'value'; return viewValue(); }, products: viewProducts, movements: viewMovements, locations: viewLocations, users: viewUsers,
   purchases: viewPurchases, suppliers: viewSuppliers, backups: viewBackups, counting: viewCounting, 'an-customers': viewAnCustomers,
-  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, quality: viewQuality, complaints: viewComplaints, subcontract: viewSubcontract, sales: viewSales, deliveries: viewDeliveries, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
+  settings: viewSettings, audit: viewAudit, 'an-ml': viewAnML, production: viewProduction, quality: viewQuality, capacity: viewCapacity, complaints: viewComplaints, subcontract: viewSubcontract, sales: viewSales, deliveries: viewDeliveries, costing: viewCosting, pricelist: viewPricelist, operations: viewOperations };
 $('#brand').innerHTML = BRAND;
 const startTab = { insights: 'an-overview' }[new URLSearchParams(location.search).get('tab')] || new URLSearchParams(location.search).get('tab');
 if (startTab && TABS.some(t => t[0] === startTab)) state.tab = startTab;

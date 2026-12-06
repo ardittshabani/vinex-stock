@@ -218,6 +218,11 @@
   @media (max-width:760px) { .polines tr.grp, .polines tr.full { display:block; margin:6px 0 8px; } .polines tr.grp td, .polines tr.full td { display:block; } }
   .polines tr.bad input { border-color:var(--out); background:var(--out-bg); }
   .polines tr.dim td { opacity:.6; }
+  fieldset.packs { border:1px solid var(--line-2); border-radius:var(--r-ctl); padding:8px 10px 10px; margin:0 0 12px; }
+  fieldset.packs legend { font-size:11px; color:var(--muted); padding:0 4px; }
+  @media (max-width:760px) { #pkbody tr { grid-template-columns:1fr 44px; align-items:end; } #pkbody td:nth-child(3) { grid-column:1 / -1; order:1; }
+    #pkbody td[data-label]::before { content:attr(data-label); display:block; font-size:10.5px; color:var(--muted); margin-bottom:3px; } }
+  .packbtns { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:-4px 0 10px; }
   .loadgrid { width:100%; border-collapse:collapse; }
   .loadgrid th, .loadgrid td { padding:8px 10px; border-bottom:1px solid var(--line-2); text-align:left; vertical-align:top; min-width:104px; }
   .loadgrid thead th { font-size:10.5px; color:var(--muted); font-weight:500; white-space:nowrap; }
@@ -675,6 +680,7 @@ async function handleScan(code) {
     const r = await api('/lookup?code=' + encodeURIComponent(code));
     scanFeedback(true);
     if (r.location_id) { toast('Lokacioni: ' + r.location); return; }
+    if (r.pack) toast(`${r.sku}: ${r.pack.name} me ${fmt(r.pack.qty)} ${UNIT(r.unit)}`);
     state.stockFilter = r.sku; go('stock'); lotsDialog(r.id);
   } catch (e) {
     scanFeedback(false);
@@ -868,11 +874,12 @@ async function lotsDialog(pid) {
     <p class="muted" style="margin:-10px 0 16px">${esc(p.name)}${p.spec ? ` · ${esc(p.spec)}` : ''}</p>
     ${s ? `<div style="margin-bottom:16px">${gauge(s)}<div class="small muted" style="margin-top:6px">${fmt(s.total)} ${esc(UNIT(p.unit))} në stok${ALT(s.total, p) ? ` (${ALT(s.total, p)})` : ''}${p.min_stock ? `, minimumi ${fmt(p.min_stock)}` : ''}</div></div>` : ''}
     ${rows.length ? `<div class="panel tablewrap"><table><thead><tr><th>Lokacioni</th><th>Loti / nr. i shkrirjes</th><th class="num">Sasia</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.location)}</td><td>${r.lot ? `${esc(r.lot)}<div class="sub">pranuar ${dmy(r.first_in)}</div>` : '<span class="muted">Pa lot</span>'}</td><td class="num"><span class="qty">${fmt(r.qty)}</span><span class="unit">${esc(UNIT(p.unit))}</span>${altLine(r.qty, p)}</td>
-      <td class="rowacts">${r.lot ? `<button type="button" class="link" data-trace="${esc(r.lot)}">Gjurmo</button><button type="button" class="link" data-lotlabel="${esc(r.lot)}">Etiketë</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Pa stok.</div>'}
+      <td class="rowacts">${r.lot ? `<button type="button" class="link" data-trace="${esc(r.lot)}">Gjurmo</button><button type="button" class="link" data-lotlabel="${esc(r.lot)}">Etiketë</button>${p.packs?.length ? `<button type="button" class="link" data-boxlabel="${esc(r.lot)}">Etiketa kutie</button>` : ''}` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Pa stok.</div>'}
     <div class="actions" style="flex-wrap:wrap"><button type="button" class="btn" data-plabel style="margin-right:auto">Etiketë</button><button type="button" class="btn" onclick="$('#dlg').close();openProduct(${pid})">Analiza</button><button type="button" class="btn" onclick="showHistory(${pid})">Historiku</button>
       ${canMove() ? `<button type="button" class="btn" onclick="$('#dlg').close();movementDialog('OUT',${pid})">Dalje</button><button type="button" class="btn primary" onclick="$('#dlg').close();movementDialog('IN',${pid})">Pranim</button>` : '<button class="btn primary">Mbyll</button>'}</div></form>`;
-  $('[data-plabel]', dlg).onclick = () => labelsDialog([productLabelItem(p)], `Etiketë për ${p.sku}`);
+  $('[data-plabel]', dlg).onclick = () => labelsDialog([productLabelItem(p), ...(p.packs || []).map(k => packLabelItem(p, k))], `Etiketa për ${p.sku}`);
   $$('[data-lotlabel]', dlg).forEach(b => b.onclick = () => labelsDialog([lotLabelItem(p, b.dataset.lotlabel)], `Etiketë për lotin ${b.dataset.lotlabel}`));
+  $$('[data-boxlabel]', dlg).forEach(b => b.onclick = () => labelsDialog(p.packs.map(k => packLabelItem(p, k, b.dataset.boxlabel)), `Etiketa paketimi për lotin ${b.dataset.boxlabel}`));
   if (!dlg.open) dlg.showModal();
 }
 
@@ -899,6 +906,7 @@ function movementDialog(kind, presetPid, presetLot) {
       <div class="field"><label>${kind === 'ADJUST' ? 'Sasia e numëruar' : 'Sasia'}</label><input name="${qname}" type="number" step="any" min="0" inputmode="decimal" required></div>
       <div class="field"><label>Loti / numri i shkrirjes${kind === 'IN' ? '' : ' (opsional)'}</label><input name="lot" list="lots" autocomplete="off" value="${esc(presetLot || '')}" ${presetLot ? 'data-touched="1"' : ''}><datalist id="lots"></datalist></div>
     </div>
+    <div class="packbtns" id="packbtns" hidden></div>
     <div class="field" id="weighrow" hidden><label>Ose peshoni: kg neto në peshore</label><input id="weigh" type="number" step="any" min="0" inputmode="decimal" placeholder="p.sh. 12,4"><div class="hint" id="weighinfo"></div></div>
     ${kind === 'IN' ? '<details class="morefields"><summary>Çmimi i blerjes (opsional)</summary><div class="field"><label>Çmimi për njësi në €, mesatarizohet me koston e stokut</label><input name="unit_cost" type="number" step="any" min="0" inputmode="decimal"></div></details>' : ''}
     ${kind === 'OUT' ? '<div class="field"><label>Klienti (opsional)</label><input name="customer" list="custlist" autocomplete="off" placeholder="Kujt i shkon malli"><datalist id="custlist"></datalist></div>' : ''}
@@ -952,6 +960,27 @@ function movementDialog(kind, presetPid, presetLot) {
     $('#lots').innerHTML = detail.filter(r => r.lot).map(r => `<option value="${esc(r.lot)}">${esc(r.location)}: ${fmt(r.qty)}</option>`).join('');
     fifo();
   };
+  const packs = () => {   // + one box / pallet: adds its quantity; a scanned pack barcode does the same
+    const p = findProduct(form.product.value), el = $('#packbtns');
+    if (!p || +form.dataset.pid === p.id) return;      // only when the product really changes (a click on a button must not be lost)
+    if (form.dataset.pid && form.dataset.packn !== undefined) form[qname].value = '';   // packs of the previous product do not carry over
+    form.dataset.pid = p.id; delete form.dataset.packn;
+    el.hidden = !p.packs?.length;
+    el.innerHTML = p?.packs?.length ? `<span class="small muted">Shto paketim:</span> ${p.packs.map(k => `<button type="button" class="btn sm" data-pack="${k.id}">${icon('plus')}${esc(k.name)} ${fmt(k.qty)}</button>`).join('')}<span class="small" id="packsum"></span>` : '';
+  };
+  form.addPack = k => {
+    const q = form[qname], n = (+form.dataset.packn || 0) + 1, before = q.value === '' ? 0 : +q.value;
+    q.value = Math.round((before + k.qty) * 1000) / 1000;
+    form.dataset.packn = n;
+    const el = $('#packsum'); if (el) el.textContent = ` · ${n} paketim${n === 1 ? '' : 'e'} = ${fmt(+q.value)}`;
+    q.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  $('#packbtns').addEventListener('click', e => {
+    const b = e.target.closest('[data-pack]'); if (!b) return;
+    const p = findProduct(form.product.value), k = p?.packs.find(x => x.id === +b.dataset.pack);
+    if (k) form.addPack(k);
+  });
+  form[qname].addEventListener('input', e => { if (e.isTrusted) { delete form.dataset.packn; const el = $('#packsum'); if (el) el.textContent = ''; } });
   const setStep = () => {
     const p = findProduct(form.product.value), q = form[qname];
     q.step = p && p.unit === 'pcs' ? '1' : 'any';
@@ -974,11 +1003,11 @@ function movementDialog(kind, presetPid, presetLot) {
     else form[qname].focus();
   });
   ['input', 'change'].forEach(ev => form.addEventListener(ev, e => {
-    if (e.target.name === 'product') { fillLots(); setStep(); }
+    if (e.target.name === 'product') { fillLots(); setStep(); packs(); }
     if (e.target.name === 'location_id' || e.target.name === 'lot') fifo();
     if (e.target.id !== 'weigh') hint();
   }));
-  setStep();
+  setStep(); packs();
   fillLots(); hint();
   form.querySelector('[data-scan]').onclick = () => scanProduct(form);
 }
@@ -1202,6 +1231,9 @@ function productDialog(id, presetFields) {
     <div class="two"><div class="field"><label>Stoku minimal (niveli i alarmit)</label><input name="min_stock" type="number" step="any" min="0" value="${p.min_stock ?? 0}"></div>
       <div class="field"><label>Kostoja për njësi në € (opsionale)</label><input name="unit_cost" type="number" step="any" min="0" value="${p.unit_cost ?? ''}"></div></div>
     <div class="field"><label>Barkodi ose vlera QR në paketim (opsionale)</label><div class="inputrow"><input name="barcode" autocomplete="off" value="${esc(p.barcode)}"><button type="button" class="btn" data-scan>${icon('scan')}Skano</button></div></div>
+    <fieldset class="packs"><legend>Paketimet (kuti, qese, paletë): një skanim i barkodit të paketimit regjistron gjithë sasinë</legend>
+      <table class="polines"><thead><tr><th>Emri</th><th>Sasia</th><th>Barkodi i paketimit</th><th></th></tr></thead><tbody id="pkbody"></tbody></table>
+      <button type="button" class="btn" id="pkadd">${icon('plus')}Shto paketim</button></fieldset>
     <div class="two"><div class="field"><label>Prodhohet nga (shifra e lëndës së parë, opsionale)</label><input name="material_sku" list="mats" autocomplete="off" placeholder="p.sh. RM-10B21-8" value="${esc(mat?.sku || '')}">
         <datalist id="mats">${state.products.filter(x => x.id !== id).map(x => `<option value="${esc(x.sku)}">${esc(x.name)}</option>`).join('')}</datalist></div>
       <div class="field"><label id="perlbl">Lënda për 1.000 ${esc(UNIT(p.unit || 'kg'))}</label><input name="material_per_1000" type="number" step="any" min="0" placeholder="p.sh. 22,5" value="${p.material_per_1000 ?? ''}"></div></div>
@@ -1211,6 +1243,9 @@ function productDialog(id, presetFields) {
     <div class="actions">${id ? `<button type="button" class="btn" data-delete style="margin-right:auto;color:var(--out);border-color:var(--out)">Fshij</button>` : ''}<button type="button" class="btn" data-cancel>Anulo</button><button class="btn primary">Ruaj artikullin</button></div></form>`,
     async (v, f) => {
       const body = { ...v }; if (id) body.active = f.active.checked;
+      Object.keys(body).filter(k => k.startsWith('pk_')).forEach(k => delete body[k]);
+      body.packs = $$('#pkbody tr', f).map(tr => ({ id: tr.dataset.id || null, name: $('[name=pk_name]', tr).value, qty: $('[name=pk_qty]', tr).value, barcode: $('[name=pk_bc]', tr).value }))
+        .filter(k => k.name.trim() || k.qty !== '');
       try { await api(id ? '/products/' + id : '/products', { method: id ? 'PUT' : 'POST', body }); }
       catch (ex) {
         if (ex.data?.stock === undefined || !confirm(ex.message + '\n\nTë çaktivizohet gjithsesi?')) throw ex;
@@ -1219,11 +1254,23 @@ function productDialog(id, presetFields) {
       toast('Artikulli u ruajt');
     });
   pform.querySelector('[data-scan]').onclick = async () => { const c = await scanCode(); if (c) pform.barcode.value = c; };
+  const pkRow = (k = {}) => `<tr data-id="${k.id || ''}"><td><input name="pk_name" value="${esc(k.name || '')}" placeholder="p.sh. Kuti" aria-label="Emri i paketimit"></td>
+    <td class="q" data-label="Sasia"><input name="pk_qty" type="number" min="0" step="any" value="${k.qty ?? ''}" placeholder="p.sh. 500" aria-label="Sasia në paketim"></td>
+    <td data-label="Barkodi"><div class="inputrow"><input name="pk_bc" autocomplete="off" value="${esc(k.barcode || '')}" aria-label="Barkodi i paketimit"><button type="button" class="btn" data-pkscan aria-label="Skano barkodin">${icon('scan')}</button></div></td>
+    <td><button type="button" class="btn" data-pkrm aria-label="Hiq paketimin">&times;</button></td></tr>`;
+  const pkbody = $('#pkbody', pform);
+  pkbody.innerHTML = (p.packs || []).map(pkRow).join('');
+  $('#pkadd', pform).onclick = () => { pkbody.insertAdjacentHTML('beforeend', pkRow()); $$('[name=pk_name]', pkbody).at(-1).focus(); };
+  pkbody.addEventListener('click', async e => {
+    const tr = e.target.closest('tr'); if (!tr) return;
+    if (e.target.closest('[data-pkrm]')) tr.remove();
+    else if (e.target.closest('[data-pkscan]')) { const c = await scanCode(); if (c) $('[name=pk_bc]', tr).value = c; }
+  });
   const del = pform.querySelector('[data-delete]');
   if (del) del.onclick = () => deleteProduct(p, pform);
   const perLabel = () => {
     const m = state.products.find(x => x.sku.toLowerCase() === pform.material_sku.value.trim().toLowerCase());
-    $('#perlbl').textContent = `${m ? esc(UNIT(m.unit)) : 'Lënda'} per 1,000 ${pform.unit.value || 'pcs'}`;
+    $('#perlbl').textContent = `${m ? UNIT(m.unit) : 'Lënda'} për 1.000 ${UNIT(pform.unit.value || 'pcs')}`;
   };
   ['input', 'change'].forEach(ev => { pform.material_sku.addEventListener(ev, perLabel); pform.unit.addEventListener(ev, perLabel); });
   perLabel();
@@ -1381,10 +1428,13 @@ async function applyCode(form, code) {   // product (barcode / SKU / Prodata cod
       if (form.location_id) { form.location_id.value = r.location_id; form.location_id.dispatchEvent(new Event('change', { bubbles: true })); }
       scanFeedback(true); toast('Lokacioni: ' + r.location); return;
     }
+    const same = form.dataset.pid ? +form.dataset.pid === r.id : findProduct(form.product.value)?.id === r.id;
     form.product.value = productLabel(r);
     if (r.lot && form.lot) { form.lot.value = r.lot; form.lot.dataset.touched = '1'; }
     form.product.dispatchEvent(new Event('input', { bubbles: true }));
-    (form.qty || form.counted)?.focus();
+    const q = form.qty || form.counted;
+    if (r.pack && form.addPack) { form.addPack(r.pack); scanFeedback(true); toast(`${r.sku}: ${r.pack.name} ${fmt(r.pack.qty)} ${UNIT(r.unit)} · gjithsej ${fmt(+q.value)}`); return; }
+    q?.focus();
     scanFeedback(true);
     toast('U gjet ' + r.sku);
   } catch (e) { scanFeedback(false); toast(e.message); }
@@ -2861,6 +2911,8 @@ function qrSvg(text) { const q = qrcode(0, 'M'); q.addData(text, 'Byte'); q.make
 const productLabelItem = p => ({ code: p.barcode || p.sku, title: p.sku, sub: p.name, line: [p.spec, UNIT(p.unit)].filter(Boolean).join(' · ') });
 /* short codes keep 1D barcodes narrow enough for small labels: VXL<product id>-<lot>, VXP<location id> */
 const lotLabelItem = (p, lot) => ({ code: `VXL${p.id}-${lot}`, title: p.sku, sub: p.name, line: `Loti / shkrirja: ${lot}` });
+const packLabelItem = (p, k, lot) => ({ code: lot ? `VXK${k.id}-${lot}` : (k.barcode || `VXK${k.id}`), title: `${p.sku} · ${k.name}`,
+  sub: `${fmt(k.qty)} ${UNIT(p.unit)}${p.kg_per_1000 && p.unit === 'pcs' ? ` · ${fmt(Math.round(k.qty * p.kg_per_1000 / 10) / 100)} kg` : ''}`, line: lot ? `Loti / shkrirja: ${lot}` : p.name });
 const locLabelItem = l => ({ code: `VXP${l.id}`, title: l.name, sub: 'Lokacion', line: '' });
 const LABEL_FORMATS = { a4: 'A4, 3 × 8 etiketa (70 × 37 mm)', roll: 'Printer etiketash, 100 × 50 mm', small: 'Printer etiketash, 57 × 32 mm' };
 function labelsDialog(items, title) {

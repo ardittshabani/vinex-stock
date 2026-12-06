@@ -2369,3 +2369,70 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn("cap_over", {i["key"] for i in self.c.get("/api/today").get_json()["items"]})
         o = self.c.get(f"/api/production/{a}").get_json()
         self.assertEqual([(s["operation"], s["hours"]) for s in o["routing"]], [("Heading", 31.0), ("Thread rolling", 15.5), ("Zinc plating", 0)])
+
+
+class PackTests(unittest.TestCase):
+    """Pack sizes with their own barcodes: saved with the product, found by the scanner, kept ids, conflicts refused."""
+
+    def setUp(self):
+        db = stock.connect()
+        for t in ("requests", "pack_sizes", "routing_steps", "routings", "work_centers", "lot_status", "inspection_results", "inspections",
+                  "inspection_plans", "counts", "pending_counts", "lot_files", "cost_history", "norm_versions", "price_proposals", "price_history",
+                  "movements", "sc_returns", "sc_lines", "subcontract_orders", "complaints", "deliveries", "so_lines", "sales_orders",
+                  "production_orders", "customers", "po_lines", "purchase_orders", "products", "locations", "suppliers"):
+            db.execute(f"DELETE FROM {t}")
+        db.execute("DELETE FROM stock_balances")
+        db.close()
+        self.c = client_as("admin", ADMIN_PW)
+        self.bolt = self.c.post("/api/products", json={"sku": "HB-M8", "name": "Hex bolt M8", "unit": "pcs", "barcode": "3800001000017",
+                                                       "packs": [{"name": "Kuti", "qty": 500, "barcode": "13800001000014"},
+                                                                 {"name": "Paletë", "qty": 40000, "barcode": "23800001000011"}]}).get_json()["id"]
+
+    def tearDown(self):
+        db = stock.connect()
+        db.execute("DELETE FROM pack_sizes")
+        db.close()
+
+    def product(self):
+        return next(p for p in self.c.get("/api/products?all=1").get_json() if p["id"] == self.bolt)
+
+    def test_scan_pack_and_edit(self):
+        packs = self.product()["packs"]
+        self.assertEqual([(k["name"], k["qty"]) for k in packs], [("Kuti", 500), ("Paletë", 40000)])
+        r = self.c.get("/api/lookup?code=13800001000014").get_json()
+        self.assertEqual((r["sku"], r["pack"]["name"], r["pack"]["qty"]), ("HB-M8", "Kuti", 500))
+        self.assertNotIn("pack", self.c.get("/api/lookup?code=3800001000017").get_json())       # the piece barcode
+        box = packs[0]["id"]
+        r = self.c.get(f"/api/lookup?code=VXK{box}-H123").get_json()                            # a printed box label with its lot
+        self.assertEqual((r["pack"]["qty"], r["lot"]), (500, "H123"))
+        # edit: the box keeps its id (labels keep working), the pallet goes, a bag comes; barcodes swap in one save
+        body = {"sku": "HB-M8", "name": "Hex bolt M8", "unit": "pcs", "barcode": "3800001000017",
+                "packs": [{"id": box, "name": "Kuti", "qty": 250, "barcode": "33800001000018"}, {"name": "Qese", "qty": 100, "barcode": "13800001000014"}]}
+        self.assertEqual(self.c.put(f"/api/products/{self.bolt}", json=body).status_code, 200)
+        packs = self.product()["packs"]
+        self.assertEqual([(k["name"], k["qty"], k["barcode"]) for k in packs], [("Kuti", 250, "33800001000018"), ("Qese", 100, "13800001000014")])
+        self.assertEqual(packs[0]["id"], box)
+        self.assertEqual(self.c.get("/api/lookup?code=13800001000014").get_json()["pack"]["name"], "Qese")
+        self.assertEqual(self.c.get("/api/lookup?code=23800001000011").status_code, 404)
+        # saving the product without the field leaves the packs alone
+        self.c.put(f"/api/products/{self.bolt}", json={"sku": "HB-M8", "name": "Hex bolt M8", "unit": "pcs", "barcode": "3800001000017"})
+        self.assertEqual(len(self.product()["packs"]), 2)
+
+    def test_conflicts_and_whole_pieces(self):
+        base = {"sku": "HB-M8", "name": "Hex bolt M8", "unit": "pcs", "barcode": "3800001000017"}
+        for packs, msg in (([{"name": "Kuti", "qty": 12.5}], "numra të plotë"),
+                           ([{"name": "Kuti", "qty": 0}], "së paku"),
+                           ([{"name": "Kuti", "qty": 500, "barcode": "3800001000017"}], "barkodi i një artikulli"),
+                           ([{"name": "A", "qty": 1, "barcode": "X1"}, {"name": "B", "qty": 2, "barcode": "X1"}], "dy herë")):
+            r = self.c.put(f"/api/products/{self.bolt}", json={**base, "packs": packs})
+            self.assertIn(r.status_code, (400, 409))
+            self.assertIn(msg, r.get_json()["error"])
+        self.assertEqual(len(self.product()["packs"]), 2)                          # nothing half-saved
+        r = self.c.post("/api/products", json={"sku": "NUT-M8", "name": "Nut", "unit": "pcs", "packs": [{"name": "Kuti", "qty": 1000, "barcode": "13800001000014"}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("HB-M8", r.get_json()["error"])
+        r = self.c.post("/api/products", json={"sku": "NUT-M8", "name": "Nut", "unit": "pcs", "barcode": "23800001000011"})
+        self.assertEqual(r.status_code, 409)
+        # deleting the product removes its packs
+        self.assertEqual(self.c.delete(f"/api/products/{self.bolt}", json={}).status_code, 200)
+        self.assertEqual(self.c.get("/api/lookup?code=13800001000014").status_code, 404)

@@ -710,6 +710,15 @@ def m013_routings(db):
         db.execute("ALTER TABLE production_orders ADD COLUMN due_date TEXT")
 
 
+def m014_pack_sizes(db):
+    """Pack sizes of a product (box of 500, pallet of 40,000), each with its own barcode: one scan books the whole pack."""
+    db.execute("""CREATE TABLE IF NOT EXISTS pack_sizes(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products(id),
+        name TEXT NOT NULL, qty REAL NOT NULL CHECK(qty > 0), barcode TEXT, position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')))""")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_pack_barcode ON pack_sizes(barcode) WHERE barcode IS NOT NULL")
+    db.execute("CREATE INDEX IF NOT EXISTS ix_pack_product ON pack_sizes(product_id, position)")
+
+
 MIGRATIONS = [
     (1, "base schema", m001_base_schema, True),
     (2, "engineer role", m002_engineer_role, False),
@@ -724,6 +733,7 @@ MIGRATIONS = [
     (11, "subcontracting", m011_subcontracting, True),
     (12, "customer complaints (8D)", m012_complaints, True),
     (13, "routings, work centers, production due dates", m013_routings, True),
+    (14, "pack sizes with their own barcodes", m014_pack_sizes, True),
 ]
 
 
@@ -1113,7 +1123,10 @@ def list_products():
     db = get_db()
     include_inactive = request.args.get("all") == "1"
     q = "SELECT * FROM products" + ("" if include_inactive else " WHERE active=1") + " ORDER BY sku"
-    return jsonify([dict(r) for r in db.execute(q)])
+    packs = {}
+    for r in db.execute("SELECT id, product_id, name, qty, barcode FROM pack_sizes ORDER BY position, qty"):
+        packs.setdefault(r["product_id"], []).append({k: r[k] for k in ("id", "name", "qty", "barcode")})
+    return jsonify([{**dict(r), "packs": packs.get(r["id"], [])} for r in db.execute(q)])
 
 
 UNITS = {"kg": "kg", "kgs": "kg", "kilogram": "kg", "kilograms": "kg", "kilogramë": "kg",
@@ -1203,6 +1216,58 @@ def set_material(db, pid, payload):
     db.execute("UPDATE products SET material_id=?, material_per_1000=? WHERE id=?", (m["id"], per, pid))
 
 
+def set_packs(db, pid, payload, sku):
+    """Pack sizes, only when the field is sent: [{id (to keep an existing one), name, qty, barcode}]. A pack left out
+    is removed. A pack keeps its id, so labels printed with VXK<id> keep working after an edit."""
+    if "packs" not in payload:
+        return
+    unit = db.execute("SELECT unit, barcode FROM products WHERE id=?", (pid,)).fetchone()
+    old = {r["id"]: dict(r) for r in db.execute("SELECT * FROM pack_sizes WHERE product_id=?", (pid,))}
+    keep, seen = set(), set()
+    rows = [x for x in (payload.get("packs") or []) if isinstance(x, dict) and (text(x, "name") or x.get("qty") not in (None, ""))]
+    for i, x in enumerate(rows, start=1):
+        name = text(x, "name") or f"Paketim {i}"
+        qty = num(x.get("qty"), f"Sasia në paketimin '{name}'", 0.001)
+        if unit["unit"] == "pcs" and abs(qty - round(qty)) > 1e-9:
+            raise ApiError(f"Paketimi '{name}': copët janë numra të plotë")
+        bc = text(x, "barcode") or None
+        if bc:
+            if bc in seen:
+                raise ApiError(f"Barkodi '{bc}' është dy herë")
+            seen.add(bc)
+            if bc == unit["barcode"] or db.execute("SELECT 1 FROM products WHERE barcode=?", (bc,)).fetchone():
+                raise ApiError(f"Barkodi '{bc}' është barkodi i një artikulli, jo i një paketimi")
+            other = db.execute("SELECT p.sku FROM pack_sizes k JOIN products p ON p.id=k.product_id WHERE k.barcode=? AND k.product_id != ?",
+                               (bc, pid)).fetchone()
+            if other:
+                raise ApiError(f"Barkodi '{bc}' përdoret nga një paketim i {other['sku']}", 409)
+        kid = x.get("id")
+        kid = int(kid) if kid not in (None, "") and int(kid) in old else None
+        if kid:
+            keep.add(kid)
+            db.execute("UPDATE pack_sizes SET name=?, qty=?, barcode=NULL, position=? WHERE id=?", (name, qty, i, kid))
+            rows[i - 1] = {"id": kid, "barcode": bc}
+        else:
+            kid = db.execute("INSERT INTO pack_sizes(product_id, name, qty, position) VALUES (?,?,?,?)", (pid, name, qty, i)).lastrowid
+            keep.add(kid)
+            rows[i - 1] = {"id": kid, "barcode": bc}
+    for kid in set(old) - keep:
+        db.execute("DELETE FROM pack_sizes WHERE id=?", (kid,))
+    for r in rows:          # barcodes last, so two packs can swap theirs in one save
+        db.execute("UPDATE pack_sizes SET barcode=? WHERE id=?", (r["barcode"], r["id"]))
+    new = [dict(r) for r in db.execute("SELECT name, qty, barcode FROM pack_sizes WHERE product_id=? ORDER BY position", (pid,))]
+    before = [{k: o[k] for k in ("name", "qty", "barcode")} for o in sorted(old.values(), key=lambda o: o["position"])]
+    if new != before:
+        audit(db, "product", pid, "packs", sku, packs=[[f"{b['name']} {b['qty']:g}" for b in before], [f"{n['name']} {n['qty']:g}" for n in new]])
+
+
+def product_barcode_free(db, f, pid=None):
+    if f["barcode"]:
+        k = db.execute("SELECT p.sku FROM pack_sizes k JOIN products p ON p.id=k.product_id WHERE k.barcode=?", (f["barcode"],)).fetchone()
+        if k:
+            raise ApiError(f"Barkodi '{f['barcode']}' është barkodi i një paketimi të {k['sku']}", 409)
+
+
 def duplicate_message(e, f):
     return f"Barkodi '{f['barcode']}' përdoret nga një artikull tjetër" if "barcode" in str(e).lower() else f"Shifra '{f['sku']}' ekziston"
 
@@ -1214,6 +1279,7 @@ def create_product():
     f = product_fields(payload)
     db.execute("BEGIN IMMEDIATE")
     try:
+        product_barcode_free(db, f)
         cur = db.execute(
             """INSERT INTO products(sku,name,category,spec,unit,min_stock,unit_cost,prodata_code,barcode,kg_per_1000)
                VALUES (:sku,:name,:category,:spec,:unit,:min_stock,:unit_cost,:prodata_code,:barcode,:kg_per_1000)""",
@@ -1221,6 +1287,7 @@ def create_product():
         )
         set_material(db, cur.lastrowid, payload)
         set_supplier(db, cur.lastrowid, payload)
+        set_packs(db, cur.lastrowid, payload, f["sku"])
         if f["unit_cost"] is not None:
             db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?, 'manual')", (cur.lastrowid, f["unit_cost"]))
         audit(db, "product", cur.lastrowid, "create", f["sku"])
@@ -1247,6 +1314,7 @@ def update_product(pid):
     db.execute("BEGIN IMMEDIATE")
     try:
         before = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        product_barcode_free(db, f, pid)
         if before and before["active"] and not f["active"] and payload.get("confirm_with_stock") is not True:
             on_hand = round(product_on_hand(db, pid), 3)
             if abs(on_hand) > 0.0005:   # an inactive product drops out of the stock list and the stock value
@@ -1264,6 +1332,7 @@ def update_product(pid):
             raise ApiError("Artikulli nuk u gjet", 404)
         set_material(db, pid, payload)
         set_supplier(db, pid, payload)
+        set_packs(db, pid, payload, f["sku"])
         after = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
         if before["unit_cost"] != after["unit_cost"] and after["unit_cost"] is not None:
             db.execute("INSERT INTO cost_history(product_id, cost, source) VALUES (?,?, 'manual')", (pid, after["unit_cost"]))
@@ -1313,6 +1382,8 @@ def delete_product(pid):
         for t in ("norm_versions", "price_proposals", "price_history"):
             db.execute(f"DELETE FROM {t} WHERE product_id=?", (pid,))
         db.execute("UPDATE lot_files SET product_id=NULL WHERE product_id=?", (pid,))
+        for t in ("pack_sizes", "routing_steps", "routings", "inspection_plans"):
+            db.execute(f"DELETE FROM {t} WHERE product_id=?", (pid,))
         db.execute("DELETE FROM products WHERE id=?", (pid,))
         audit(db, "product", pid, "delete", p["sku"], name=p["name"], movements_deleted=moves)
         db.execute("COMMIT")
@@ -1320,6 +1391,14 @@ def delete_product(pid):
         db.execute("ROLLBACK")
         raise
     return jsonify(ok=True, deleted_sku=p["sku"], movements_deleted=moves if with_history else 0)
+
+
+def pack_lookup(db, where, arg):
+    r = db.execute(f"""SELECT p.id, p.sku, p.name, p.unit, k.id AS pack_id, k.name AS pack_name, k.qty AS pack_qty
+                        FROM pack_sizes k JOIN products p ON p.id=k.product_id WHERE p.active=1 AND {where}""", (arg,)).fetchone()
+    if not r:
+        return None
+    return {"id": r["id"], "sku": r["sku"], "name": r["name"], "unit": r["unit"], "pack": {"id": r["pack_id"], "name": r["pack_name"], "qty": r["pack_qty"]}}
 
 
 @app.get("/api/lookup")
@@ -1341,10 +1420,15 @@ def lookup():
             if not p:
                 raise ApiError(f"Asnjë artikull aktiv me shifrën '{parts[2]}'", 404)
             return jsonify({**dict(p), "lot": parts[3]})
-    # short codes for 1D barcode labels (a long code makes a barcode too wide): VXP<location id>, VXL<product id>-<lot>
-    short = re.fullmatch(r"VX([PL])(\d{1,9})(?:-(.+))?", code, re.IGNORECASE)
+    # short codes for 1D barcode labels (a long code makes a barcode too wide): VXP<location id>, VXL<product id>-<lot>,
+    # VXK<pack id> and VXK<pack id>-<lot> (a box label)
+    short = re.fullmatch(r"VX([PLK])(\d{1,9})(?:-(.+))?", code, re.IGNORECASE)
     if short:
         kind, num_id, lot_ = short[1].upper(), int(short[2]), short[3]
+        if kind == "K":
+            r = pack_lookup(db, "k.id=?", num_id)
+            if r:
+                return jsonify({**r, "lot": lot_} if lot_ else r)
         if kind == "P" and lot_ is None:
             loc = db.execute("SELECT id, name FROM locations WHERE id=? AND active=1", (num_id,)).fetchone()
             if loc:
@@ -1353,6 +1437,10 @@ def lookup():
             p = db.execute("SELECT id, sku, name, unit FROM products WHERE id=? AND active=1", (num_id,)).fetchone()
             if p:
                 return jsonify({**dict(p), "lot": lot_})
+    if not db.execute("SELECT 1 FROM products WHERE barcode=?", (code,)).fetchone():
+        r = pack_lookup(db, "k.barcode=?", code)
+        if r:
+            return jsonify(r)
     p = db.execute(
         """SELECT id, sku, name, unit FROM products
            WHERE active=1 AND (barcode=? OR lower(sku)=lower(?) OR lower(prodata_code)=lower(?))
